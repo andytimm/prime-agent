@@ -1,0 +1,1 @@
+- Updated the fork to Prime Agent 0.10.7 while preserving custom themes, Claude collaborators, and named Claude completion cards.

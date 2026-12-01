@@ -34,7 +34,7 @@ use pa_core::session_engine::agent_messaging::{
     register_agent_message_host_handlers, register_agent_observe_host_handlers,
     AgentFamilyRelationship, AgentMessageController,
 };
-use pa_core::session_engine::rlm_host::{RlmSpawnRequest, RlmSubagentHost};
+use pa_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
 use pa_daemon::agent_messaging::{LinkAgentMessageController, LinkAgentObserveController};
 use pa_daemon::rlm_children::{ParentIdentity, SupervisorChildSessions};
 use pa_daemon::supervisor_link::SupervisorLink;
@@ -268,6 +268,19 @@ fn write_faux_script(dir: &Path, name: &str, responses: &Value) -> PathBuf {
     path
 }
 
+/// Pin the legacy direct-row agent-message rendering for the suites
+/// whose assertions read the delivered prompt and its card out of the
+/// transcript: the default route sends deliveries through the session
+/// inbox (a short notice plus a durable record), so these pin the kill
+/// switch. The inbox route is covered end-to-end by `agent_inbox_e2e`.
+fn pin_legacy_agent_message_delivery(agent_dir: &Path) {
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "agentInbox": { "enabled": false } }).to_string(),
+    )
+    .expect("write the inbox kill switch");
+}
+
 fn receipt_listing(dir: &Path) -> String {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map(|entries| {
@@ -346,6 +359,7 @@ async fn parent_child_agent_message_round_trip_end_to_end() {
     let agent_dir = dir.path().join("agent");
     let sessions_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    pin_legacy_agent_message_delivery(&agent_dir);
     let receipts_dir = dir.path().join("receipts");
     std::fs::create_dir_all(&receipts_dir).expect("receipts dir");
 
@@ -416,6 +430,7 @@ async fn parent_child_agent_message_round_trip_end_to_end() {
         session_file: Some(parent_session_file),
         thinking: None,
         child_script: Some(child_script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     let handle = children
         .spawn(RlmSpawnRequest {
@@ -424,6 +439,7 @@ async fn parent_child_agent_message_round_trip_end_to_end() {
             model: None,
             thinking: None,
             cwd: None,
+            kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -616,6 +632,7 @@ async fn family_edges_never_cross_families_end_to_end() {
     let agent_dir = dir.path().join("agent");
     let sessions_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    pin_legacy_agent_message_delivery(&agent_dir);
     let receipts_dir = dir.path().join("receipts");
     std::fs::create_dir_all(&receipts_dir).expect("receipts dir");
 
@@ -747,6 +764,7 @@ async fn family_edges_never_cross_families_end_to_end() {
             session_file: Some(file.clone()),
             thinking: None,
             child_script: Some(kid_script.to_string_lossy().to_string()),
+            refine_child: false,
         });
         let handle = children
             .spawn(RlmSpawnRequest {
@@ -755,6 +773,7 @@ async fn family_edges_never_cross_families_end_to_end() {
                 model: None,
                 thinking: None,
                 cwd: None,
+                kind: RlmSpawnKind::Subagent,
                 spawned_by_request_id: None,
                 factory: None,
             })
@@ -889,6 +908,7 @@ async fn family_edges_never_cross_families_end_to_end() {
         session_file: Some(kid_a_file.clone()),
         thinking: None,
         child_script: Some(kid_script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     let grandkid_handle = kid_children
         .spawn(RlmSpawnRequest {
@@ -897,6 +917,7 @@ async fn family_edges_never_cross_families_end_to_end() {
             model: None,
             thinking: None,
             cwd: None,
+            kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -1209,6 +1230,7 @@ async fn parent_renames_a_child_end_to_end() {
         session_file: Some(parent_session_file.clone()),
         thinking: None,
         child_script: Some(child_script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     let handle = children
         .spawn(RlmSpawnRequest {
@@ -1217,6 +1239,7 @@ async fn parent_renames_a_child_end_to_end() {
             model: None,
             thinking: None,
             cwd: None,
+            kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -1261,6 +1284,7 @@ async fn parent_renames_a_child_end_to_end() {
             subagent_host: Some(Arc::clone(&children) as Arc<dyn RlmSubagentHost>),
             usage_store: None,
             progress_note_emit: None,
+            inbox: None,
         },
         None,
         None,
@@ -1601,6 +1625,7 @@ async fn passivated_child_recent_messages_reads_its_file_end_to_end() {
         session_file: parent_summary["sessionFile"].as_str().map(str::to_string),
         thinking: None,
         child_script: Some(kid_script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     children
         .spawn(RlmSpawnRequest {
@@ -1608,6 +1633,7 @@ async fn passivated_child_recent_messages_reads_its_file_end_to_end() {
             name: Some("kid-a".to_string()),
             model: None,
             thinking: None,
+            kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
             factory: None,
@@ -1770,6 +1796,7 @@ async fn family_members_read_each_others_transcripts_end_to_end() {
             session_file: summary["sessionFile"].as_str().map(str::to_string),
             thinking: None,
             child_script: Some(kid_script.to_string_lossy().to_string()),
+            refine_child: false,
         });
         let mut handles = Vec::new();
         for kid in kids {
@@ -1779,6 +1806,7 @@ async fn family_members_read_each_others_transcripts_end_to_end() {
                     name: Some((*kid).to_string()),
                     model: None,
                     thinking: None,
+                    kind: RlmSpawnKind::Subagent,
                     cwd: None,
                     spawned_by_request_id: None,
                     factory: None,

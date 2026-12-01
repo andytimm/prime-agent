@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use pa_agent::agent::Subscription;
-use pa_agent::types::{AgentEvent, AssistantMessage, StopReason, Usage};
+use pa_agent::types::{AgentEvent, AssistantMessage, StopReason, ToolResultContent, Usage};
 use pa_telemetry::{
     base_properties, Properties, RunTrigger, TelemetryClient, TelemetryClientConfig, ToolCategory,
 };
@@ -36,8 +36,7 @@ use super::error_classify::classify_error_message;
 mod track;
 pub use track::{
     track_catalog_refresh, track_compaction_abort_declared, track_daemon_event_summary,
-    track_deleted_child_usage_captured, track_model_refused, track_worker_adoption,
-    track_worker_children_closed,
+    track_model_refused, track_worker_adoption, track_worker_children_closed,
 };
 
 mod classify;
@@ -183,6 +182,7 @@ struct SessionTotals {
     aborted_run_count: u64,
     prompt_count: u64,
     tool_call_count: u64,
+    video_attachment_count: u64,
     compaction_count: u64,
     retry_count: u64,
     failover_count: u64,
@@ -240,6 +240,8 @@ struct ActiveRun {
     turn_count: u64,
     tool_call_count: u64,
     tool_error_count: u64,
+    /// Video blocks the tool results carried (the `attach_video` adoption count).
+    video_attachment_count: u64,
     compaction_count: u64,
     retry_count: u64,
     failover_count: u64,
@@ -323,12 +325,6 @@ struct CounterValues {
     kernel_bootstrap_cold_count: u64,
     kernel_bootstrap_failed_count: u64,
     kernel_bootstrap_max_ms: u64,
-    rlm_child_usage_count: u64,
-    rlm_child_input_tokens: u64,
-    rlm_child_output_tokens: u64,
-    rlm_child_cache_read_tokens: u64,
-    rlm_child_cache_write_tokens: u64,
-    rlm_child_cost: f64,
     /// `feature_<name>_<outcome>_count` over the fixed feature vocabulary.
     feature_outcomes: std::collections::BTreeMap<String, u64>,
 }
@@ -390,22 +386,8 @@ impl SessionCounters {
                     values.kernel_bootstrap_failed_count,
                 ),
                 ("kernel_bootstrap_max_ms", values.kernel_bootstrap_max_ms),
-                ("rlm_child_usage_count", values.rlm_child_usage_count),
-                ("rlm_child_input_tokens", values.rlm_child_input_tokens),
-                ("rlm_child_output_tokens", values.rlm_child_output_tokens),
-                (
-                    "rlm_child_cache_read_tokens",
-                    values.rlm_child_cache_read_tokens,
-                ),
-                (
-                    "rlm_child_cache_write_tokens",
-                    values.rlm_child_cache_write_tokens,
-                ),
             ] {
                 properties.set(key, Value::from(value));
-            }
-            if values.rlm_child_usage_count > 0 {
-                properties.set("rlm_child_cost", Value::from(values.rlm_child_cost));
             }
             for (key, count) in &values.feature_outcomes {
                 properties.set(key, Value::from(*count));
@@ -635,6 +617,10 @@ impl SessionTelemetry {
             properties.set("failed_run_count", Value::from(totals.failed_run_count));
             properties.set("aborted_run_count", Value::from(totals.aborted_run_count));
             properties.set("tool_call_count", Value::from(totals.tool_call_count));
+            properties.set(
+                "video_attachment_count",
+                Value::from(totals.video_attachment_count),
+            );
             properties.set("compaction_count", Value::from(totals.compaction_count));
             properties.set(
                 "model_call_count",
@@ -681,29 +667,6 @@ impl SessionTelemetry {
     /// uploads.
     pub fn note_skill_used(&self) {
         self.counters.with(|values| values.skill_use_count += 1);
-    }
-
-    /// One durable child-usage attribution row landed in the parent
-    /// session (the RLM producer's flush), summed into the `rlm_child_*`
-    /// counters on `agent session ended`.
-    pub fn note_child_usage_attributed(
-        &self,
-        input_tokens: u64,
-        output_tokens: u64,
-        cache_read_tokens: u64,
-        cache_write_tokens: u64,
-        cost: f64,
-    ) {
-        self.counters.with(|values| {
-            values.rlm_child_usage_count += 1;
-            values.rlm_child_input_tokens += input_tokens;
-            values.rlm_child_output_tokens += output_tokens;
-            values.rlm_child_cache_read_tokens += cache_read_tokens;
-            values.rlm_child_cache_write_tokens += cache_write_tokens;
-            if cost.is_finite() && cost > 0.0 {
-                values.rlm_child_cost += cost;
-            }
-        });
     }
 
     fn session_properties(&self) -> Properties {
@@ -770,6 +733,7 @@ fn handle_event(
                 turn_count: 0,
                 tool_call_count: 0,
                 tool_error_count: 0,
+                video_attachment_count: 0,
                 compaction_count: 0,
                 retry_count: 0,
                 failover_count: 0,
@@ -916,8 +880,8 @@ fn handle_event(
         AgentEvent::ToolExecutionEnd {
             tool_call_id,
             tool_name,
+            result,
             is_error,
-            ..
         } => {
             let started_at = state.tool_starts.remove(&tool_call_id);
             let duration_ms = started_at.map_or(0, |start| now.saturating_sub(start));
@@ -927,6 +891,12 @@ fn handle_event(
                 if is_error {
                     run.tool_error_count += 1;
                 }
+                // The kernel turns only accepted video attachments into video blocks.
+                run.video_attachment_count += result
+                    .content
+                    .iter()
+                    .filter(|block| matches!(block, ToolResultContent::Video(_)))
+                    .count() as u64;
                 run.tool_duration_ms += duration_ms;
                 let tool_stats = run.tool_summary.entry(category).or_default();
                 tool_stats.calls += 1;
@@ -974,6 +944,7 @@ fn finalize_run_locked(client: &TelemetryClient, execution_mode: &str, state: &m
     let outcome = run_outcome(run.last_assistant.as_ref());
     state.totals.run_count += 1;
     state.totals.tool_call_count += run.tool_call_count;
+    state.totals.video_attachment_count += run.video_attachment_count;
     state.totals.compaction_count += run.compaction_count;
     match outcome {
         "success" => state.totals.successful_run_count += 1,
@@ -1160,7 +1131,7 @@ pub fn build_client(
             config.install_id = id;
             let mut sinks: Vec<Arc<dyn pa_telemetry::TelemetrySink>> = Vec::new();
             if let Some(endpoint) = telemetry_endpoint() {
-                sinks.push(Arc::new(pa_telemetry::AnalyticsSink::with_http_builder(
+                sinks.push(Arc::new(pa_telemetry::AnalyticsSink::new(
                     endpoint,
                     pa_ai::utils::tls::http_client_builder(),
                 )));

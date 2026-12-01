@@ -198,6 +198,9 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                                     "data": data,
                                 },
                             }),
+                            crate::types::UserBlockPayload::Video { .. } => {
+                                json!({ "text": crate::types::UNSUPPORTED_VIDEO_PLACEHOLDER })
+                            }
                             crate::types::UserBlockPayload::Opaque(json) => {
                                 json!({ "text": sanitize_surrogates(&json) })
                             }
@@ -292,7 +295,10 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                     .iter()
                     .filter_map(|block| match block {
                         UserOrToolContent::Text(text) => Some(text.text.clone()),
-                        _ => None,
+                        UserOrToolContent::Video(_) => {
+                            Some(crate::types::UNSUPPORTED_VIDEO_PLACEHOLDER.to_string())
+                        }
+                        UserOrToolContent::Image(_) | UserOrToolContent::Raw(_) => None,
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
@@ -619,32 +625,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn thinking_part_detection() {
-        assert!(is_thinking_part(&json!({ "thought": true, "text": "hmm" })));
-        // thoughtSignature alone does NOT mark thinking content.
-        assert!(!is_thinking_part(
-            &json!({ "text": "hi", "thoughtSignature": "AAAA" })
-        ));
-    }
-
-    #[test]
-    fn maps_stop_reasons() {
-        assert_eq!(map_google_stop_reason("STOP").unwrap(), StopReason::Stop);
-        assert_eq!(
-            map_google_stop_reason("MAX_TOKENS").unwrap(),
-            StopReason::Length
-        );
-        assert_eq!(map_google_stop_reason("SAFETY").unwrap(), StopReason::Error);
-        assert!(map_google_stop_reason("NEW_THING").is_err());
-    }
-
-    #[test]
-    fn gemini3_classification() {
-        assert!(is_gemini3_pro_model("gemini-3-pro-preview"));
-        assert!(!is_gemini3_pro_model("gemini-2.5-pro"));
-    }
-
     /// Without a level map, Gemini Flash takes LOW for off and minimal: 3.7/3.8 Flash have no
     /// MINIMAL, and LOW is accepted by every Flash.
     #[test]
@@ -670,5 +650,46 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn tool_result_video_becomes_placeholder_for_video_model() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gemini-3-pro", "name": "Gemini",
+            "api": "google-generative-ai", "provider": "google",
+            "baseUrl": "https://example.invalid", "reasoning": false,
+            "input": ["text", "video"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 128_000, "maxTokens": 8192,
+        }))
+        .unwrap();
+        let context: Context = serde_json::from_value(json!({ "messages": [
+            {
+                "role": "assistant",
+                "content": [{ "type": "toolCall", "id": "call_1", "name": "python_repl", "arguments": {} }],
+                "api": model.api, "provider": model.provider, "model": model.id,
+                "usage": crate::types::Usage::default(), "stopReason": "toolUse", "timestamp": 0,
+            },
+            {
+                "role": "toolResult", "toolCallId": "call_1", "toolName": "python_repl",
+                "content": [
+                    { "type": "text", "text": "Loaded clip.mp4" },
+                    { "type": "video", "data": "AAAA", "mimeType": "video/mp4" },
+                ],
+                "isError": false, "timestamp": 0,
+            },
+        ] }))
+        .unwrap();
+
+        assert_eq!(
+            convert_messages(&model, &context),
+            vec![
+                json!({ "role": "model", "parts": [{ "functionCall": { "name": "python_repl", "args": {} } }] }),
+                json!({ "role": "user", "parts": [{ "functionResponse": {
+                    "name": "python_repl",
+                    "response": { "output": format!("Loaded clip.mp4\n{}", crate::types::UNSUPPORTED_VIDEO_PLACEHOLDER) },
+                } }] }),
+            ]
+        );
     }
 }

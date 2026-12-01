@@ -22,8 +22,10 @@
     clippy::struct_excessive_bools,
     clippy::struct_field_names
 )]
+pub mod a2a;
 pub mod acp;
 pub mod agent_engine;
+pub mod agent_inbox;
 pub mod agent_message_broadcast;
 pub mod agent_message_ingest;
 pub mod agent_messaging;
@@ -43,6 +45,7 @@ pub(crate) mod compaction_supervision;
 pub(crate) mod context_tree_cache;
 pub(crate) mod context_tree_children;
 pub(crate) mod create_reuse;
+pub mod decision_engine;
 pub mod descriptor;
 pub mod engine;
 pub(crate) mod factory_activity;
@@ -73,11 +76,11 @@ pub mod prompt_admission;
 pub mod protocol;
 pub(crate) mod queue_commands;
 pub(crate) mod recovery_pacing;
+mod refine_children;
 pub mod registration;
 pub(crate) mod registry;
 mod revival_gate;
 pub mod rlm_child_model;
-pub mod rlm_child_usage;
 pub mod rlm_children;
 pub mod rlm_ledger;
 pub(crate) mod rlm_roster;
@@ -90,6 +93,7 @@ pub(crate) mod scheduling_catalog;
 pub(crate) mod session_bindings;
 pub(crate) mod session_catalog;
 pub(crate) mod session_commands;
+pub(crate) mod session_content_search;
 pub(crate) mod session_custom;
 pub mod session_export;
 pub mod session_input_pause;
@@ -120,6 +124,8 @@ pub(crate) mod update_prepare;
 pub(crate) mod update_restore;
 pub(crate) mod update_roster;
 pub(crate) mod update_stop;
+pub(crate) mod usage_ledger;
+pub(crate) mod usage_report;
 pub(crate) mod user_bash;
 pub mod util;
 pub mod worker;

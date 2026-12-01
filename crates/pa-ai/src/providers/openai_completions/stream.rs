@@ -12,7 +12,9 @@ use crate::event_stream::{
     AssistantMessageEventWriter,
 };
 use crate::providers::openai_completions::convert::{map_stop_reason, parse_chunk_usage};
-use crate::providers::openai_completions::errors::{openai_http_error, openrouter_raw_metadata};
+use crate::providers::openai_completions::errors::{
+    openai_http_error, openai_stream_error, openrouter_raw_metadata,
+};
 use crate::providers::openai_completions::get_compat_cache_control;
 use crate::providers::openai_completions::params::{build_headers, build_params};
 use crate::providers::openai_completions::{
@@ -41,7 +43,7 @@ struct StreamingState {
     tool_call_blocks_by_index: HashMap<u64, usize>,
     tool_call_blocks_by_id: HashMap<String, usize>,
     tool_call_partial_args: HashMap<usize, StreamingJsonAccumulator>,
-    reasoning_details_by_index: Vec<(u64, Map<String, Value>)>,
+    reasoning_details: Vec<(u64, Map<String, Value>)>,
     next_reasoning_details_index: u64,
     reasoning_details_block: Option<usize>,
     response_service_tier: Option<String>,
@@ -60,7 +62,7 @@ impl StreamingState {
             tool_call_blocks_by_index: HashMap::new(),
             tool_call_blocks_by_id: HashMap::new(),
             tool_call_partial_args: HashMap::new(),
-            reasoning_details_by_index: Vec::new(),
+            reasoning_details: Vec::new(),
             next_reasoning_details_index: 0,
             reasoning_details_block: None,
             response_service_tier: None,
@@ -265,20 +267,6 @@ fn handle_chunk(
         return;
     };
 
-    if let Some(content) = delta.get("content").and_then(|value| value.as_str()) {
-        if !content.is_empty() {
-            let index = state.ensure_text_block(writer);
-            if let Some(AssistantContent::Text(text)) = state.output.content.get_mut(index) {
-                text.text.push_str(content);
-            }
-            writer.push(AssistantMessageEvent::TextDelta {
-                content_index: index as u64,
-                delta: content.to_string(),
-                partial: state.output.clone(),
-            });
-        }
-    }
-
     // Some endpoints return reasoning in reasoning_content (llama.cpp), or reasoning (other openai
     // compatible endpoints). Use the first non-empty reasoning field to avoid duplication.
     let mut found_reasoning_field: Option<(&str, &str)> = None;
@@ -300,6 +288,20 @@ fn handle_chunk(
             delta: reasoning_delta.to_string(),
             partial: state.output.clone(),
         });
+    }
+
+    if let Some(content) = delta.get("content").and_then(|value| value.as_str()) {
+        if !content.is_empty() {
+            let index = state.ensure_text_block(writer);
+            if let Some(AssistantContent::Text(text)) = state.output.content.get_mut(index) {
+                text.text.push_str(content);
+            }
+            writer.push(AssistantMessageEvent::TextDelta {
+                content_index: index as u64,
+                delta: content.to_string(),
+                partial: state.output.clone(),
+            });
+        }
     }
 
     if let Some(tool_calls) = delta.get("tool_calls").and_then(|value| value.as_array()) {
@@ -368,10 +370,22 @@ fn handle_chunk(
             let explicit_index = detail.get("index").and_then(serde_json::Value::as_u64);
             let index = explicit_index.unwrap_or(state.next_reasoning_details_index);
             state.next_reasoning_details_index = state.next_reasoning_details_index.max(index + 1);
-            if let Some((_, merged)) = state
-                .reasoning_details_by_index
-                .iter_mut()
-                .find(|(existing, _)| *existing == index)
+            // Details are keyed by (type, index): Gemini streams a `reasoning.text` and a
+            // `reasoning.encrypted` detail both at index 0, and they must replay as two records.
+            // A fragment without a `type` continues the latest detail at its index.
+            let detail_type = detail.get("type").and_then(Value::as_str);
+            if let Some((_, merged)) =
+                state
+                    .reasoning_details
+                    .iter_mut()
+                    .rev()
+                    .find(|(existing_index, existing)| {
+                        let existing_type = existing.get("type").and_then(Value::as_str);
+                        *existing_index == index
+                            && (detail_type.is_none()
+                                || existing_type.is_none()
+                                || detail_type == existing_type)
+                    })
             {
                 for (key, value) in detail_object {
                     if let (
@@ -386,12 +400,10 @@ fn handle_chunk(
                     }
                 }
             } else {
-                state
-                    .reasoning_details_by_index
-                    .push((index, detail_object.clone()));
+                state.reasoning_details.push((index, detail_object.clone()));
             }
 
-            if detail.get("type").and_then(|value| value.as_str()) == Some("reasoning.encrypted") {
+            if detail_type == Some("reasoning.encrypted") {
                 if let (Some(id), Some(data)) = (
                     detail.get("id").and_then(|value| value.as_str()),
                     detail.get("data").filter(|value| !value.is_null()),
@@ -409,7 +421,7 @@ fn handle_chunk(
         }
         // The signature is encoded once at stream end (and on the error path) by
         // `encode_reasoning_details_signature`, not per delta.
-        if !state.reasoning_details_by_index.is_empty() && state.reasoning_details_block.is_none() {
+        if !state.reasoning_details.is_empty() && state.reasoning_details_block.is_none() {
             state
                 .output
                 .content
@@ -435,7 +447,7 @@ fn encode_reasoning_details_signature(state: &mut StreamingState) {
     let Some(block_index) = state.reasoning_details_block else {
         return;
     };
-    let mut sorted = state.reasoning_details_by_index.clone();
+    let mut sorted = state.reasoning_details.clone();
     sorted.sort_by_key(|(index, _)| *index);
     let details: Vec<Value> = sorted
         .into_iter()
@@ -624,7 +636,7 @@ async fn run_stream(
     if !(200..300).contains(&response.status) {
         let body = response.read_all_text().await.unwrap_or_default();
         return Err(openai_http_error(
-            response.status,
+            Some(response.status),
             &body,
             response.headers.clone(),
         ));
@@ -635,45 +647,16 @@ async fn run_stream(
     });
 
     let mut state = StreamingState::new(output.clone());
-    let mut decoder = SseDecoder::new();
-    loop {
-        let chunk = match response.next_text().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(error) => {
-                // TS catch: encode the reasoning-details signature, then settle the partial tool
-                // calls before the error event carries the message.
-                encode_reasoning_details_signature(&mut state);
-                settle_partial_tool_calls(&mut state);
-                repair_unnamed_tool_calls(&mut state.output);
-                *output = state.output;
-                return Err(error);
-            }
-        };
-        let events = decoder.push_text(&chunk);
-        for event in &events {
-            if mark_done_marker(event, &mut state) {
-                // A held-open body past [DONE] never EOFs; the marker
-                // ends the stream.
-                break;
-            }
-            if let Some(chunk) = parse_sse_event_data(event) {
-                handle_chunk(&chunk, model, cache_write_cost, &mut state, writer);
-            }
-        }
-        if state.saw_done_marker {
-            break;
-        }
-    }
-    if !state.saw_done_marker {
-        for event in decoder.finish() {
-            if mark_done_marker(&event, &mut state) {
-                continue;
-            }
-            if let Some(chunk) = parse_sse_event_data(&event) {
-                handle_chunk(&chunk, model, cache_write_cost, &mut state, writer);
-            }
-        }
+    if let Err(error) =
+        read_stream(&mut response, model, cache_write_cost, &mut state, writer).await
+    {
+        // TS catch: encode the reasoning-details signature, then settle the partial tool
+        // calls before the error event carries the message.
+        encode_reasoning_details_signature(&mut state);
+        settle_partial_tool_calls(&mut state);
+        repair_unnamed_tool_calls(&mut state.output);
+        *output = state.output;
+        return Err(error);
     }
     // The multiplier table is OpenAI's own; gateways price tiers per endpoint
     // (OpenRouter reports its cost in usage instead, see parse_chunk_usage).
@@ -723,6 +706,54 @@ async fn run_stream(
         )));
     }
 
+    Ok(())
+}
+
+/// Read the SSE body into `state` until the `[DONE]` marker or the end of the body.
+async fn read_stream(
+    response: &mut HttpResponse,
+    model: &Model,
+    cache_write_cost: Option<f64>,
+    state: &mut StreamingState,
+    writer: &AssistantMessageEventWriter,
+) -> Result<(), ProviderError> {
+    let mut decoder = SseDecoder::new();
+    while let Some(text) = response.next_text().await? {
+        for event in decoder.push_text(&text) {
+            if mark_done_marker(&event, state) {
+                // A held-open body past [DONE] never EOFs; the marker
+                // ends the stream.
+                return Ok(());
+            }
+            handle_event(&event, response, model, cache_write_cost, state, writer)?;
+        }
+    }
+    for event in decoder.finish() {
+        if mark_done_marker(&event, state) {
+            continue;
+        }
+        handle_event(&event, response, model, cache_write_cost, state, writer)?;
+    }
+    Ok(())
+}
+
+/// Handle one SSE event. A chunk carrying an `error` object fails the request, as the `openai`
+/// SDK's stream reader throws on `data.error`.
+fn handle_event(
+    event: &ServerSentEvent,
+    response: &HttpResponse,
+    model: &Model,
+    cache_write_cost: Option<f64>,
+    state: &mut StreamingState,
+    writer: &AssistantMessageEventWriter,
+) -> Result<(), ProviderError> {
+    let Some(chunk) = parse_sse_event_data(event) else {
+        return Ok(());
+    };
+    if let Some(error) = chunk.get("error").filter(|error| error.is_object()) {
+        return Err(openai_stream_error(error, response.headers.clone()));
+    }
+    handle_chunk(&chunk, model, cache_write_cost, state, writer);
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 # Set up the Claude collaborator on a second Mac
 
-Use the **same collaborator checkout**, not the stock Prime Agent 0.10.5 release. On the source Mac, record `git rev-parse HEAD` and check `git status --short`: a clone at that SHA does not include uncommitted changes. Transfer those changes too, including `local-skills/claude-code/`. Do not copy credentials, session logs, `.venv`, or `target/`.
+Use the **same collaborator checkout**, not the stock Prime Agent 0.10.7 release. On the source Mac, record `git rev-parse HEAD` and check `git status --short`: a clone at that SHA does not include uncommitted changes. Transfer those changes too, including `local-skills/claude-code/`. Do not copy credentials, session logs, `.venv`, or `target/`.
 
 On the second Mac, start at the checkout root in a native terminal. Have Xcode Command Line Tools, Rust/Cargo, Python 3.11+, `uv`, and the native `claude` CLI on PATH. Sign in to Claude Code with your subscription on this Mac; configure Prime's own model access separately.
 
@@ -23,10 +23,10 @@ To reproduce the same catalogs later, use the recorded `catalog-ref` instead of 
 
 ```sh
 case "$(uname -m)" in arm64) tag=darwin-arm64 ;; x86_64) tag=darwin-x64 ;; *) exit 1 ;; esac
-pkg="$out/prime-agent-0.10.5-$tag"
+pkg="$out/prime-agent-0.10.7-$tag"
 (cd "$out" && shasum -a 256 -c SHA256SUMS)
 unset PI_PACKAGE_DIR
-"$pkg/prime-agent" --version  # 0.10.5
+"$pkg/prime-agent" --version  # 0.10.7
 ```
 
 ## Add the local skill and opt into previews

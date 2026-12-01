@@ -5,6 +5,20 @@
 
 use std::sync::Arc;
 
+/// One parked refinement outcome's idle-boundary apply, with who
+/// triggered the refinement (`None` when the engine has nothing parked).
+pub type PendingRefineApply<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Option<(
+                    pa_core::session_engine::refine::RefinementSource,
+                    anyhow::Result<pa_core::session_engine::refine::CommittedRefinement>,
+                )>,
+            > + Send
+            + 'a,
+    >,
+>;
+
 use anyhow::Result;
 use pa_agent::abort::AbortSignal;
 use pa_core::session_engine::provider_adapter::json_round_trip;
@@ -113,6 +127,14 @@ pub trait SessionEngine: Send + Sync {
     /// a real agent loop no-op.
     fn abort_in_flight_turn(&self) {}
 
+    /// Stop only the session's detached (backgrounded) kernel cell — the
+    /// scoped idle cancel's target: no queue is touched, no turn is
+    /// aborted, and `false` answers when no detached execution runs.
+    /// Engines without a kernel no-op.
+    fn abort_background_cell(&self) -> bool {
+        false
+    }
+
     /// Switch the queue delivery modes live: apply the persisted mode to
     /// the engine's agent-level queues too.
     fn set_queue_modes(&self, steering: Option<&str>, follow_up: Option<&str>) {
@@ -142,17 +164,24 @@ pub trait SessionEngine: Send + Sync {
     /// reads the persisted setting at its build. Blocking: call off the runtime.
     fn set_auto_compaction_enabled(&self, _enabled: bool) {}
 
-    /// Consume a pending compact-trigger auto-refine review: the engine
-    /// resolves the model and runs the gated round. `Ok(None)` is every
-    /// silent outcome — no trigger armed, a gate drop, cooldown, or decline.
+    /// Consume a pending compact-trigger auto-refine round: the engine
+    /// reads the gates and, when one is due, spawns the refinement child
+    /// (fire-and-wake; its reply applies on arrival). `Ok` is every silent
+    /// outcome — no trigger armed, a gate drop, cooldown, an in-flight
+    /// round, or a spawned child.
     ///
     /// # Errors
     ///
-    /// Errors when the armed round itself fails (its model call).
-    fn consume_compact_auto_refine(
-        &self,
-    ) -> anyhow::Result<Option<pa_core::refinement::RefinementResult>> {
-        Ok(None)
+    /// Errors when the armed round's spawn itself fails.
+    fn consume_compact_auto_refine(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Apply the oldest parked refinement outcome at the session's idle boundary:
+    /// the worker's runner owns turn admission, so this never interleaves
+    /// with a running turn's rows. `None` when the engine has nothing parked.
+    fn apply_pending_refine_outcome(&self) -> PendingRefineApply<'_> {
+        Box::pin(async { None })
     }
 
     /// Run one branch summary (`navigate_tree` with `summarize`): summarize
@@ -198,11 +227,11 @@ pub trait SessionEngine: Send + Sync {
         None
     }
     /// The worker's turn loop started: engines hosting RLM children hold
-    /// the task prompts of children spawned from here until `on_turn_done`.
+    /// task prompts until `on_turn_done`, unless a positive collect releases one.
     fn on_turn_start(&self) {}
     /// The worker's turn loop completed: engines hosting RLM children
-    /// release prompt tasks spawned mid-turn, so the parent's continuation
-    /// request always reaches the provider before a child's first turn.
+    /// release prompt tasks still held from this turn. A positive collect can
+    /// start its selected child before the parent continues.
     fn on_turn_done(&self) {}
 
     /// Finalize session telemetry at session close: emit `agent session
@@ -264,19 +293,15 @@ pub trait SessionEngine: Send + Sync {
     /// the flags are authoritative and survive every session replacement.
     fn configure_create_model(&self, _selection: EngineModelSelection) {}
 
-    /// The create command's `--models` scope, plus whether the session
-    /// continues an existing file: fresh sessions start on the first
-    /// scoped model or the saved default; continuing sessions keep their own.
-    fn configure_startup_scope(
-        &self,
-        _scoped_models: Vec<pa_core::models::ScopedModel>,
-        _patterns: Vec<String>,
-        _is_continuing: bool,
-    ) {
-    }
+    /// The create's model selection settled (after the saved-model restore),
+    /// plus whether the session continues an existing file.
+    fn configure_startup(&self, _is_continuing: bool) {}
 
     /// Set the session's resolved service-tier preference before the next request.
     fn configure_service_tier(&self, _tier: Option<pa_types::ai::ServiceTier>) {}
+
+    /// Set the transport the session's next request uses when it does not pin one.
+    fn configure_transport(&self, _transport: pa_core::settings::TransportSetting) {}
 
     /// The effective thinking level as a wire name (`"off"`, `"minimal"`, ...):
     /// the create-config flag (else the settings default, else `"medium"`),
@@ -285,14 +310,15 @@ pub trait SessionEngine: Send + Sync {
         None
     }
 
-    /// The session's assembled system prompt, when the engine can produce
-    /// it synchronously (the HTML export embeds it).
-    fn export_system_prompt(&self) -> Option<String> {
-        None
+    /// The session's assembled system prompt (the HTML export embeds it).
+    fn export_system_prompt(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(async { None })
     }
 
     /// The session's registered tools for the export's tools section: built
-    /// now when not yet built; `None` mid-turn.
+    /// now when not yet built.
     fn export_tools(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<Value>>> + Send + '_>> {
@@ -364,6 +390,19 @@ pub trait SessionEngine: Send + Sync {
     /// Clears the stored note at the run boundary; engines without a note
     /// store do nothing.
     fn clear_progress_note(&self) {}
+
+    /// Whether the given store is still the engine session's published
+    /// inbox: the consumed withdrawal re-checks its captured store under
+    /// the slot's mutex, inside the core's critical section, so a store a
+    /// replacement retired never trims the successor's batch or drops its
+    /// wake rows. Engines without an inbox slot model no replacement and
+    /// keep the permissive default.
+    fn inbox_is_live(
+        &self,
+        _inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
+    ) -> bool {
+        true
+    }
 
     /// The session's autonomous-run status snapshot (the accounting lock
     /// is async-held, hence the boxed future). The scripted harness reports `None`.
@@ -441,18 +480,36 @@ pub trait SessionEngine: Send + Sync {
         Box::pin(async { None })
     }
 
-    /// Run one refinement (the daemon `refine` command): plan, apply, and
-    /// persist the harness state.
+    /// Run the mechanical refinement rollback (the daemon `refine` command
+    /// with a `rollbackId`): invert the target refinement's applied edits
+    /// inline — no model pass, no child.
     ///
     /// # Errors
     ///
     /// Errors when the engine does not support refinement, or model
-    /// resolution, the session build, or the round fails.
-    fn run_refinement(
+    /// resolution, the session build, or the rollback fails.
+    fn run_rollback_refinement(
         &self,
         options: pa_core::session_engine::refine::RefineOptions,
     ) -> Result<Value> {
         let _ = options;
+        anyhow::bail!("This session does not support refinement")
+    }
+
+    /// Spawn the refinement child (the daemon `refine` command without a
+    /// `rollbackId`): fire-and-wake — the child plans and its proposal
+    /// applies when it settles. Answers the child's id.
+    ///
+    /// # Errors
+    ///
+    /// Errors when the engine does not support refinement, the session
+    /// build, or the spawn admission fails.
+    fn spawn_refinement_child(
+        &self,
+        options: pa_core::session_engine::refine::RefineOptions,
+        source: pa_core::session_engine::refine::RefinementSource,
+    ) -> Result<String> {
+        let _ = (options, source);
         anyhow::bail!("This session does not support refinement")
     }
 

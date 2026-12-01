@@ -13,6 +13,7 @@ pub mod compaction;
 pub mod compaction_exec;
 pub mod compaction_trace;
 pub mod compaction_utils;
+pub mod decision_api;
 pub mod engine;
 pub mod error_classify;
 pub mod factory_host;
@@ -22,10 +23,13 @@ pub mod goal_driver;
 pub mod harness_digest;
 pub mod headless;
 pub mod host_requests;
+mod image_gate;
 pub mod image_model_routing;
+pub mod inbox;
 pub mod ipython_state;
 pub mod late_sent_messages;
 pub mod messages;
+pub mod model_resolution_notice;
 pub mod model_usage;
 pub mod provider_adapter;
 pub mod provider_failover;
@@ -36,7 +40,6 @@ mod refinement_gate;
 pub mod request_timing;
 pub mod rlm_host;
 pub mod rlm_notices;
-pub mod rlm_usage;
 pub mod runtime;
 pub mod runtime_wiring;
 pub mod semantic_edges;
@@ -50,6 +53,7 @@ pub mod state_restore_notice;
 pub mod telemetry;
 pub mod tool_bridge;
 pub mod turn_boundary;
+pub mod usage_store;
 
 mod admission;
 mod compaction_arms;
@@ -80,6 +84,12 @@ pub enum PromptOutcome {
     /// Input recognized as a session command; execution is the session
     /// engine's job.
     SessionCommand(SessionSlashCommand),
+    /// The session was busy and the delivery's streaming behavior parked
+    /// the row on the agent's lane instead of running it (the TS
+    /// `queueIfBusy` contract): the running turn's next boundary — or the
+    /// next run's poll — delivers it. The caller must not report the
+    /// parked row as a finished turn.
+    Queued,
 }
 
 /// Options for `AgentSession::prompt`.
@@ -195,7 +205,7 @@ pub struct AgentSession {
     /// Where the session's own model calls outside the agent loop record
     /// their `model_usage` rows: the session file unless the host binds
     /// its durable store (the daemon worker's).
-    usage_store: std::sync::Arc<dyn rlm_usage::RlmChildUsageStore>,
+    usage_store: std::sync::Arc<dyn usage_store::UsageStore>,
 }
 
 impl AgentSession {
@@ -233,7 +243,7 @@ impl AgentSession {
         harness_digest: Option<harness_digest::HarnessDigestContext>,
     ) -> anyhow::Result<Self> {
         let persistence = session.clone();
-        let usage_store = std::sync::Arc::new(rlm_usage::SessionUsageStore(session.clone()));
+        let usage_store = std::sync::Arc::new(usage_store::SessionUsageStore(session.clone()));
         agent
             .subscribe(move |event, _signal| {
                 let persistence = persistence.clone();

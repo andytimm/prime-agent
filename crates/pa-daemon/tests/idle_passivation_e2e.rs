@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 
 use pa_core::kernel::shared::{HostRequestHandlers, HostRequestPayload};
 use pa_core::session_engine::agent_messaging::register_agent_message_host_handlers;
-use pa_core::session_engine::rlm_host::{RlmSpawnRequest, RlmSubagentHost};
+use pa_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
 use pa_daemon::agent_messaging::LinkAgentMessageController;
 use pa_daemon::rlm_children::{ParentIdentity, SupervisorChildSessions};
 use pa_daemon::supervisor_link::SupervisorLink;
@@ -220,9 +220,13 @@ async fn a_settled_child_passivates_stays_listable_and_revives_by_agent_message(
     std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
     // The idle-eviction threshold both sides read (the worker's park arm and the
     // supervisor's fence): the settings-driven shape the VM census measures.
+    // The revival's wake oracle reads the delivered message's row in the
+    // child's session file, and the default inbox route delivers a short
+    // notice with the message in the durable inbox instead, so this suite
+    // pins the direct route; the inbox route is covered by `agent_inbox_e2e`.
     std::fs::write(
         agent_dir.join("settings.json"),
-        json!({ "idleEvictionMinutes": 1 }).to_string(),
+        json!({ "idleEvictionMinutes": 1, "agentInbox": { "enabled": false } }).to_string(),
     )
     .expect("write settings");
 
@@ -291,6 +295,7 @@ async fn a_settled_child_passivates_stays_listable_and_revives_by_agent_message(
         session_file: Some(parent_session_file),
         thinking: None,
         child_script: Some(child_script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     let handle = children
         .spawn(RlmSpawnRequest {
@@ -299,6 +304,7 @@ async fn a_settled_child_passivates_stays_listable_and_revives_by_agent_message(
             model: None,
             thinking: None,
             cwd: None,
+            kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -610,6 +616,7 @@ async fn a_parent_rename_after_a_revival_and_second_passivation_reaches_the_chil
         session_file: Some(parent_session_file),
         thinking: None,
         child_script: Some(child_script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     let handle = children
         .spawn(RlmSpawnRequest {
@@ -618,6 +625,7 @@ async fn a_parent_rename_after_a_revival_and_second_passivation_reaches_the_chil
             model: None,
             thinking: None,
             cwd: None,
+            kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
         })

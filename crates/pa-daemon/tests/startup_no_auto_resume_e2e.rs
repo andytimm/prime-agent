@@ -4,6 +4,9 @@
 //! surfaced by the heartbeat catalog instead of auto-firing.
 #![cfg(unix)]
 
+#[path = "support/daemon_socket.rs"]
+mod daemon_socket;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
@@ -127,17 +130,11 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
         )
         .spawn()
         .expect("spawn pa-daemon supervisor");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if socket.exists() {
-            return Daemon {
-                child,
-                socket: socket.to_path_buf(),
-            };
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    daemon_socket::wait_until_listening(socket, Duration::from_secs(10));
+    Daemon {
+        child,
+        socket: socket.to_path_buf(),
     }
-    panic!("supervisor socket never appeared");
 }
 
 struct Client {
@@ -478,13 +475,18 @@ fn a_due_scheduled_job_never_boots_its_session_at_daemon_start() {
         .expect("active id")
         .to_string();
 
+    // A fire that lands once the resumed session's inbox route is ready
+    // steers an `inbox_notice` row naming the `heartbeat` class; an
+    // earlier fire keeps the direct row with the ping text (the
+    // `route_heartbeat_fire` fallback). Either way the woken turn answers.
     let fired = wait_until(Duration::from_secs(30), || {
         let text = messages(&mut client, "gm1", &active_id);
-        (text.contains("the stale heartbeat ping") && text.contains("dormant reply"))
-            .then_some(text)
+        ((text.contains("new message (heartbeat)") || text.contains("the stale heartbeat ping"))
+            && text.contains("dormant reply"))
+        .then_some(text)
     });
     assert!(
-        fired.contains("the stale heartbeat ping"),
+        fired.contains("dormant reply"),
         "the heartbeat fired once the user resumed the session"
     );
 

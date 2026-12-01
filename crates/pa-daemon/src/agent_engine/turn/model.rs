@@ -33,6 +33,15 @@ impl AgentSessionEngine {
                 };
             }
         };
+        if let Some(warning) = self.unshown_model_resolution_warning() {
+            let row = pa_core::session_engine::model_resolution_notice::notice_message(&warning);
+            if !emit(EngineEvent::CustomMessage(
+                crate::session_commands::custom_message_value(&row),
+            )) {
+                return TurnResult::Aborted;
+            }
+            self.mark_model_resolution_warning_shown(warning);
+        }
         // The preflight validates the model SERVING the run: a model whose
         // provider has no configured credential fails the run before the
         // provider request, with the login-guidance message — a routed
@@ -40,7 +49,11 @@ impl AgentSessionEngine {
         let preflight_model = self
             .armed_image_route()
             .map_or_else(|| model.clone(), |route| route.target.model);
-        if self.config.faux_script.is_none() && self.current_selection().api_key.is_none() {
+        if self.config.faux_script.is_none()
+            && self
+                .selection_api_key_for(&preflight_model.provider)
+                .is_none()
+        {
             let auth = pa_core::auth::AuthStorage::create(&self.config.agent_dir);
             let registry = pa_core::models::ModelRegistry::create(
                 auth,
@@ -158,19 +171,17 @@ impl AgentSessionEngine {
             Some(&mut move |message| {
                 let engine = recovery_engine.as_ref().and_then(std::sync::Weak::upgrade);
                 let provider = message.provider.clone();
+                let error = message.error_message.clone().unwrap_or_default();
                 Box::pin(async move {
                     use pa_core::session_engine::auto_retry::AuthRecovery;
                     let Some(engine) = engine else {
                         return AuthRecovery::Retry;
                     };
-                    let refreshed = tokio::task::spawn_blocking(move || {
-                        engine.refresh_rejected_request_auth(&provider)
+                    tokio::task::spawn_blocking(move || {
+                        engine.recover_rejected_request_auth(&provider, &error)
                     })
-                    .await;
-                    match refreshed {
-                        Ok(Err(failure)) => AuthRecovery::EndTurn(failure.to_string()),
-                        Ok(Ok(())) | Err(_) => AuthRecovery::Retry,
-                    }
+                    .await
+                    .unwrap_or(AuthRecovery::Retry)
                 })
             });
         let park: Option<pa_core::session_engine::provider_park::ParkDecisionCallback> =
@@ -254,7 +265,7 @@ impl AgentSessionEngine {
                             .set_model_and_thinking_level(model, primary.thinking_level)
                             .await;
                         if let Some(core) = core {
-                            core.update_model_facts(&primary.model);
+                            core.update_model_facts(&primary.model).await;
                         }
                         if let Some(persistence) = persistence {
                             persistence
@@ -335,7 +346,7 @@ impl AgentSessionEngine {
                 agent.set_model(agent_model).await;
                 agent.set_thinking_level(thinking_level).await;
                 if let Some(core) = &core {
-                    core.update_model_facts(&primary_model);
+                    core.update_model_facts(&primary_model).await;
                 }
                 if let Some(persistence) = persistence.filter(|_| !session_restored) {
                     persistence
@@ -585,7 +596,7 @@ impl AgentSessionEngine {
                         agent.set_model(agent_model).await;
                         agent.set_thinking_level(map_thinking_level(clamped)).await;
                         if let Some(core) = &core {
-                            core.update_model_facts(&next);
+                            core.update_model_facts(&next).await;
                         }
                         if let Some(persistence) = persistence {
                             let mut session = persistence.lock().await;

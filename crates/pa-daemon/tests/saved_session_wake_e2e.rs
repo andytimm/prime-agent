@@ -23,6 +23,9 @@
 )]
 #![cfg(unix)]
 
+#[path = "support/daemon_socket.rs"]
+mod daemon_socket;
+
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -133,17 +136,11 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
         )
         .spawn()
         .expect("spawn pa-daemon supervisor");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if socket.exists() {
-            return Daemon {
-                child,
-                socket: socket.to_path_buf(),
-            };
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    daemon_socket::wait_until_listening(socket, Duration::from_secs(10));
+    Daemon {
+        child,
+        socket: socket.to_path_buf(),
     }
-    panic!("supervisor socket never appeared");
 }
 
 struct Client {
@@ -261,6 +258,16 @@ fn saved_session_wake(location: SavedLocation) {
     let agent_dir = dir.path().join("agent");
     let sessions = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions).expect("sessions dir");
+    // The woken delivery below asserts its full `[agent-message from ...]`
+    // row in the transcript: the default route sends deliveries through
+    // the session inbox, so this wake suite pins the kill switch and
+    // keeps covering the direct delivery. The inbox route is covered
+    // end-to-end by `agent_inbox_e2e`.
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "agentInbox": { "enabled": false } }).to_string(),
+    )
+    .expect("write the inbox kill switch");
     let url = spawn_mock("wake reply");
     std::fs::write(
         agent_dir.join("models.json"),

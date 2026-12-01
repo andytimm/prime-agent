@@ -1,9 +1,9 @@
 //! The input handlers behind dispatch: prompt delivery, queue
 //! operations, and agent-message delivery.
 use super::{
-    enqueue_priority, json, oneshot, parse_custom_message, parse_prompt_images, response_success,
-    sender_is_child_of, AgentFamilyRelationship, AgentMessagePromptPayload, Lane, QueueCheckpoint,
-    QueuePriority, QueuedItem, TurnPolicy, Worker, AGENT_MESSAGE_SOURCE,
+    admit_inbox_notice, enqueue_priority, json, oneshot, parse_custom_message, parse_prompt_images,
+    response_success, sender_is_child_of, AgentFamilyRelationship, AgentMessagePromptPayload, Lane,
+    QueueCheckpoint, QueuePriority, QueuedItem, TurnPolicy, Worker, AGENT_MESSAGE_SOURCE,
     DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION, QUEUED_INPUT_SUSPENDED,
 };
 
@@ -31,13 +31,23 @@ impl Worker {
             Err(error) => return response_failure(None, "prompt", &error, None),
         };
         // The reserved child-status kinds are daemon provenance: a prompt row
-        // claiming one is always a spoof — answered loudly, never parked.
+        // claiming one is always a spoof — answered loudly, never parked. The
+        // inbox notice kind is the same provenance (the daemon's admission
+        // paths own it), so it refuses identically.
         if let Some(row) = custom_message.as_ref() {
             if crate::child_status_notices::is_reserved_child_status_custom_type(row) {
                 return response_failure(
                     None,
                     "prompt",
                     &crate::child_status_notices::reserved_intake_error(),
+                    None,
+                );
+            }
+            if crate::worker::is_inbox_notice_custom_type(row) {
+                return response_failure(
+                    None,
+                    "prompt",
+                    &crate::worker::inbox_notice_intake_error(),
                     None,
                 );
             }
@@ -73,7 +83,10 @@ impl Worker {
             .filter(|id| !id.is_empty())
             .map(str::to_string);
         if let Some(admission_id) = &admission_id {
-            self.register_prompt_admission(admission_id);
+            self.register_prompt_admission(
+                admission_id,
+                payload.get("clientAdmissionId").and_then(Value::as_str),
+            );
         }
         let (done_tx, done_rx) = oneshot::channel();
         let done = if wait { Some(done_tx) } else { None };
@@ -165,9 +178,19 @@ impl Worker {
         if let Err(response) = self.require_created(lane.as_str()) {
             return response;
         }
+        // `requireBusy` admits only into a running turn the runner keeps
+        // feeding, so it never starts a turn and never resumes a suspension.
+        let require_busy = payload.get("requireBusy").and_then(Value::as_bool) == Some(true);
+        let command = if lane == Lane::Steering {
+            "steer"
+        } else {
+            "follow_up"
+        };
         // These commands are resume sites: an admitted turn with
         // `wake: "immediate"` resumes the suspension.
-        self.resume_queued_input();
+        if !require_busy {
+            self.resume_queued_input();
+        }
         let message = payload
             .get("message")
             .and_then(Value::as_str)
@@ -179,6 +202,8 @@ impl Worker {
         // The reserved child-status kinds are daemon provenance: a caller-supplied
         // row claiming one is answered loudly, never parked. The daemon's own
         // notice injection rides this command with the one-shot capability.
+        // The inbox notice kind carries the same provenance with NO client
+        // route (the daemon's inbox paths admit it), so it refuses outright.
         if let Some(row) = custom_message.as_ref() {
             if crate::child_status_notices::is_reserved_child_status_custom_type(row) {
                 let minted = crate::child_status_notices::consume(
@@ -193,8 +218,35 @@ impl Worker {
                     );
                 }
             }
+            if crate::worker::is_inbox_notice_custom_type(row) {
+                return response_failure(
+                    None,
+                    lane.as_str(),
+                    &crate::worker::inbox_notice_intake_error(),
+                    None,
+                );
+            }
+        }
+        // The routed lifecycle class: a minted child-status row lands in
+        // the session's durable inbox (class `child-exited`/`child-failed`)
+        // and ONE coalesced wake row replaces the loud follow-up turn —
+        // the same routing the kernel notices and agent messages take. A
+        // disabled inbox, an engine without a store, or a closed session
+        // falls back to the direct lane row below.
+        if let Some(row) = custom_message.as_ref() {
+            if self.route_child_status_notice(row, lane) {
+                let command = if lane == Lane::Steering {
+                    "steer"
+                } else {
+                    "follow_up"
+                };
+                return response_success(None, command, Some(json!({ "queued": true })));
+            }
         }
         let mut core = self.core.lock().unwrap();
+        if require_busy && (!core.busy || core.queued_input_parked(&self.input_pauses)) {
+            return response_success(None, command, Some(json!({ "queued": false })));
+        }
         let images = parse_prompt_images(payload);
         let item = QueuedItem {
             priority: if custom_message.is_some() {
@@ -232,12 +284,55 @@ impl Worker {
         });
         let _ = self.emit_action_update(&snapshot);
         self.work_notify.notify_one();
-        let command = if lane == Lane::Steering {
-            "steer"
-        } else {
-            "follow_up"
-        };
         response_success(None, command, Some(json!({ "queued": true })))
+    }
+
+    /// Route one minted reserved child-status row into the session inbox
+    /// (the agent-lifecycle notification class) instead of parking its
+    /// full row: the notice becomes one durable inbox entry and one
+    /// coalesced wake row carries the arrival. Answers whether the row
+    /// routed; a non-reserved row, a disabled inbox, an engine without a
+    /// store, or a closed session answers `false` and the caller parks
+    /// the direct lane row.
+    fn route_child_status_notice(&self, row: &Value, lane: Lane) -> bool {
+        if !crate::child_status_notices::is_reserved_child_status_custom_type(row) {
+            return false;
+        }
+        let Some(engine) = self.agent_engine.as_ref() else {
+            return false;
+        };
+        if !crate::agent_inbox::inbox_enabled(&engine.cwd(), &self.config.agent_dir) {
+            return false;
+        }
+        let Some(fields) = pa_core::session_engine::inbox::child_status_notice_fields(row) else {
+            return false;
+        };
+        let Some(inbox) = engine.inbox() else {
+            return false;
+        };
+        let closed_engine = std::sync::Arc::clone(engine);
+        let closed = move || closed_engine.session_is_closed();
+        match admit_inbox_notice(
+            &self.recovery,
+            &self.core,
+            &self.work_notify,
+            &inbox,
+            &self.inbox_arrivals,
+            fields,
+            lane,
+            closed,
+            Some(engine.as_ref()),
+        ) {
+            Ok(_queued) => {
+                // The routed arrival is a lane change like any other: the
+                // refreshed strip must reach the clients (the projection
+                // recomputes under the emission lock so a concurrent read
+                // hook's newer copy is never overwritten).
+                let _ = crate::worker::emit_action_update_fresh(&self.core, &self.events);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// Agent-to-agent delivery: render the `[agent-message from ...]` prompt and queue
@@ -306,7 +401,7 @@ impl Worker {
         let prompt = pa_core::session_engine::agent_messaging::create_agent_session_message_prompt(
             &AgentMessagePromptPayload {
                 message: message.to_string(),
-                sender_name,
+                sender_name: sender_name.clone(),
                 from_relationship,
             },
         );
@@ -315,6 +410,105 @@ impl Worker {
         } else {
             Lane::Steering
         };
+        // The agent-inbox route (default on): the delivered prompt lands
+        // in the session's durable inbox, and ONE short coalesced notice
+        // wakes on the delivery's lane instead of steering the full
+        // `[agent-message from ...]` row. `agentInbox.enabled: false`
+        // restores the direct row below.
+        let inbox_on = self.agent_engine.as_ref().is_some_and(|engine| {
+            crate::agent_inbox::inbox_enabled(&engine.cwd(), &self.config.agent_dir)
+        });
+        let inbox_route = self.agent_engine.as_ref().and_then(|engine| {
+            if !inbox_on {
+                return None;
+            }
+            engine
+                .inbox()
+                .map(|inbox| (std::sync::Arc::clone(engine), inbox))
+        });
+        // A closing session with the inbox on takes no delivery: no lane
+        // row or wake would announce it, so the sender sees the refusal
+        // instead of a receipt for a message nothing delivers. The check
+        // follows the store lookup: the closing paths mark the session
+        // closed before they retire its store, so a store missing because
+        // of a close is always seen as closed here (never a raw row on a
+        // retiring session).
+        if inbox_on
+            && self
+                .agent_engine
+                .as_ref()
+                .is_some_and(|engine| engine.session_is_closed())
+        {
+            return response_failure(
+                None,
+                "worker_deliver_message",
+                "Target session is closed",
+                None,
+            );
+        }
+        if let Some((engine, inbox)) = inbox_route {
+            let (id, target) = {
+                let (core, inputs) = self.summary_inputs();
+                let id =
+                    pa_core::session_engine::agent_messaging::create_agent_session_message_id();
+                let summary = self.summary_locked(&core, inputs);
+                // The receiving session's endpoint for the receipt's `target`.
+                let mut target = json!({
+                    "activeSessionId": summary.active_session_id.clone().unwrap_or_default(),
+                    "sessionId": summary.session_id,
+                    "runtimeKind": summary
+                        .runtime_kind
+                        .clone()
+                        .unwrap_or_else(|| "top-level".to_string()),
+                });
+                if let Some(name) = summary.session_name.filter(|name| !name.is_empty()) {
+                    target["sessionName"] = json!(name);
+                }
+                (id, target)
+            };
+            // The provenance the targeted reads filter on: the sender
+            // name, the message id, and the family relationship.
+            let mut meta = json!({ "id": &id, "from": &sender });
+            if let Some(relationship) = from_relationship {
+                meta["relationship"] = json!(relationship.as_str());
+            }
+            let notice = pa_core::session_engine::inbox::InboxNotice {
+                class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+                sender: Some(sender_name),
+                text: prompt,
+                meta,
+            };
+            let closed_engine = std::sync::Arc::clone(&engine);
+            // The admission answers whether ITS busy sample parked the
+            // notice: the receipt's `deliveryStatus` follows that sample,
+            // never the earlier one taken outside the lock.
+            let queued = match admit_inbox_notice(
+                &self.recovery,
+                &self.core,
+                &self.work_notify,
+                &inbox,
+                &self.inbox_arrivals,
+                notice,
+                lane,
+                move || closed_engine.session_is_closed(),
+                Some(engine.as_ref()),
+            ) {
+                Ok(queued) => queued,
+                Err(error) => {
+                    return response_failure(None, "worker_deliver_message", &error, None);
+                }
+            };
+            // The direct route's strip refresh: the queued notice row
+            // must reach the clients like any other lane change. The
+            // projection recomputes under the emission lock, so a
+            // concurrent read hook's newer strip is never overwritten by
+            // a stale copy.
+            let _ = crate::worker::emit_action_update_fresh(&self.core, &self.events);
+            // The notice is admitted live work — a restart must revive
+            // the worker to deliver it (no client reopens the session).
+            let receipt = agent_message_receipt(&id, &target, message, lane, queued, &sender);
+            return response_success(None, "worker_deliver_message", Some(receipt));
+        }
         let (id, queued, snapshot, target) = {
             let (mut core, inputs) = self.summary_inputs();
             let pending = core.steering.len() + core.follow_up.len();
@@ -397,26 +591,40 @@ impl Worker {
         });
         let _ = self.emit_action_update(&snapshot);
         self.work_notify.notify_one();
-        let timestamp = crate::util::now_iso();
-        let mut receipt = json!({
-            "id": id,
-            "source": AGENT_MESSAGE_SOURCE,
-            "target": target,
-            "message": message,
-            // TS receipts always report `steer`; the follow-up lane is the
-            // Rust extension for queue-behind-current-work delivery.
-            "deliveryMode": if lane == Lane::FollowUp { "follow_up" } else { "steer" },
-        });
-        if queued {
-            receipt["deliveryStatus"] = json!("queued");
-            receipt["queuedAt"] = json!(timestamp);
-        } else {
-            receipt["deliveryStatus"] = json!("delivered");
-            receipt["deliveredAt"] = json!(timestamp);
-        }
-        if !sender.is_null() {
-            receipt["from"] = json!(sender);
-        }
+        let receipt = agent_message_receipt(&id, &target, message, lane, queued, &sender);
         response_success(None, "worker_deliver_message", Some(receipt))
     }
+}
+
+/// The `worker_deliver_message` receipt for one accepted delivery (the
+/// direct-row and inbox routes answer the same shape).
+fn agent_message_receipt(
+    id: &str,
+    target: &Value,
+    message: &str,
+    lane: Lane,
+    queued: bool,
+    sender: &Value,
+) -> Value {
+    let timestamp = crate::util::now_iso();
+    let mut receipt = json!({
+        "id": id,
+        "source": AGENT_MESSAGE_SOURCE,
+        "target": target,
+        "message": message,
+        // TS receipts always report `steer`; the follow-up lane is the
+        // Rust extension for queue-behind-current-work delivery.
+        "deliveryMode": if lane == Lane::FollowUp { "follow_up" } else { "steer" },
+    });
+    if queued {
+        receipt["deliveryStatus"] = json!("queued");
+        receipt["queuedAt"] = json!(timestamp);
+    } else {
+        receipt["deliveryStatus"] = json!("delivered");
+        receipt["deliveredAt"] = json!(timestamp);
+    }
+    if !sender.is_null() {
+        receipt["from"] = json!(sender);
+    }
+    receipt
 }

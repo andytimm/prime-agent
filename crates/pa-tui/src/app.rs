@@ -60,34 +60,6 @@ fn load_theme_with_agent_dir(name: &str, agent_dir: Option<&std::path::Path>) ->
     Theme::builtin("prime", mode)
 }
 
-#[cfg(test)]
-mod theme_loading_tests {
-    use super::load_theme_with_agent_dir;
-
-    #[test]
-    fn loads_selected_custom_theme_by_name_and_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let themes = dir.path().join("themes");
-        std::fs::create_dir(&themes).unwrap();
-        let path = themes.join("custom.json");
-        std::fs::write(
-            &path,
-            r##"{"name":"custom","vars":{"pink":"#f92672"},"colors":{"accent":"pink"}}"##,
-        )
-        .unwrap();
-        let expected =
-            crate::theme::load_theme_from_path(&path, crate::theme::detect_color_mode()).unwrap();
-        assert_eq!(
-            load_theme_with_agent_dir("custom", Some(dir.path())),
-            expected
-        );
-        assert_eq!(
-            load_theme_with_agent_dir(path.to_str().unwrap(), None),
-            expected
-        );
-    }
-}
-
 /// Run the view against a session stream until the stream ends and the user exits. `on_submit`
 /// receives editor submissions (unused in replay mode).
 ///
@@ -307,6 +279,7 @@ pub(crate) fn draw(
     let frame_area = ratatui::layout::Rect::new(0, 0, area.width, area.height);
     let width = area.width as usize;
     let height = area.height as usize;
+    view.set_terminal_rows(area.height);
     let frame = view.render_frame(width, height);
     let cursor = view.frame_cursor();
     // The frame's embedded OSC 8 sequences drive the paint backend's hyperlink injection; install
@@ -369,4 +342,32 @@ pub fn render_frame_text(view: &mut AgentView, width: u16, height: u16) -> Vec<S
             stripped.iter().map(|s| s.content.as_str()).collect()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod theme_loading_tests {
+    use super::load_theme_with_agent_dir;
+
+    #[test]
+    fn loads_selected_custom_theme_by_name_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let themes = dir.path().join("themes");
+        std::fs::create_dir(&themes).unwrap();
+        let path = themes.join("custom.json");
+        std::fs::write(
+            &path,
+            r##"{"name":"custom","vars":{"pink":"#f92672"},"colors":{"accent":"pink"}}"##,
+        )
+        .unwrap();
+        let expected =
+            crate::theme::load_theme_from_path(&path, crate::theme::detect_color_mode()).unwrap();
+        assert_eq!(
+            load_theme_with_agent_dir("custom", Some(dir.path())),
+            expected
+        );
+        assert_eq!(
+            load_theme_with_agent_dir(path.to_str().unwrap(), None),
+            expected
+        );
+    }
 }

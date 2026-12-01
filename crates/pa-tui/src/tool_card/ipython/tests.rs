@@ -24,7 +24,16 @@ fn cell_card(code: &str, details: Value, is_error: bool, partial: bool) -> ToolC
 
 /// Render a card whose own detail matches the conversation level, with images shown.
 fn render_card(card: &ToolCallCard, detail: Detail) -> Vec<Line> {
-    render(card, 0, detail, detail, &theme(), 100, true)
+    render(
+        card,
+        0,
+        detail,
+        detail,
+        detail.edit_diffs_expanded(),
+        &theme(),
+        100,
+        true,
+    )
 }
 
 fn text_of(line: &Line) -> String {
@@ -171,6 +180,101 @@ fn sent_agent_messages_render_below_the_code() {
 }
 
 #[test]
+fn inbox_read_messages_render_with_their_transcript_rows() {
+    let details = json!({
+        "status": "ok",
+        "durationMs": 3,
+        "inboxMessages": [
+            {
+                "id": "inbox-1", "class": "agent-message", "arrivedAtMs": 1, "sender": "worker",
+                "text": "[agent-message from child:worker]\n\nDone.",
+                "meta": { "id": "agentmsg_1", "from": { "sessionName": "worker" } },
+            },
+            {
+                "id": "inbox-2", "class": "child-exited", "arrivedAtMs": 2, "sender": "probe",
+                "text": "[child-exited: child:probe] ended without a reply",
+                "meta": { "sessionName": "probe" },
+            },
+            {
+                "id": "inbox-3", "class": "bash-done", "arrivedAtMs": 3, "sender": "sleep 1",
+                "text": "[bash-done pid:7 exit:0] sleep 1",
+                "meta": { "pid": 7, "command": "sleep 1", "exitCode": 0, "exitClass": "success" },
+            },
+            {
+                "id": "inbox-4", "class": "heartbeat", "arrivedAtMs": 4, "sender": "job-1",
+                "text": "Check the run.",
+                "meta": { "schedule": "5m" },
+            },
+            {
+                "id": "inbox-5", "class": "cell-done", "arrivedAtMs": 5, "sender": "c1",
+                "text": "[cell-done id:c1 status:ok duration:1.6s]\n\nscancelled 206885",
+                "meta": { "cellId": "c1", "status": "ok", "durationMs": 1_600, "reason": "interrupted" },
+            },
+        ],
+    });
+    let card = cell_card("await rlm.inbox.read()", details, false, false);
+    let collapsed: Vec<String> = render_card(&card, Detail::Overview)
+        .iter()
+        .map(|row| text_of(row).trim_end().to_string())
+        .collect();
+    assert_eq!(
+        collapsed[1..],
+        [
+            " \u{2709} Agent message \u{b7} \u{2193} worker",
+            " \u{2709} Agent message \u{b7} \u{2193} probe",
+            " \u{2713} Background shell command finished",
+            " \u{25f7} Heartbeat prompt \u{b7} every 5m",
+            " \u{2713} Background cell finished \u{b7} 1.6s",
+        ],
+        "summary rows only when collapsed: {collapsed:?}"
+    );
+
+    let expanded: Vec<String> = render_card(&card, Detail::All)
+        .iter()
+        .map(|row| text_of(row).trim_end().to_string())
+        .collect();
+    let body_after = |header: &str| {
+        let index = expanded
+            .iter()
+            .position(|row| row == header)
+            .unwrap_or_else(|| panic!("{header} in {expanded:?}"));
+        expanded[index + 1].clone()
+    };
+    assert_eq!(
+        body_after(" \u{2709} Agent message \u{b7} \u{2193} worker"),
+        " \u{2570}\u{2500} [agent-message from child:worker]"
+    );
+    assert_eq!(
+        body_after(" \u{2709} Agent message \u{b7} \u{2193} probe"),
+        " \u{2570}\u{2500} [child-exited: child:probe] ended without a reply"
+    );
+    assert!(body_after(" \u{2713} Background shell command finished")
+        .contains("[bash-done pid:7 exit:0]"));
+    assert!(body_after(" \u{25f7} Heartbeat prompt \u{b7} every 5m").contains("Check the run."));
+    assert_eq!(
+        body_after(" \u{2713} Background cell finished \u{b7} 1.6s"),
+        " \u{2570}\u{2500} [cell-done id:c1 status:ok duration:1.6s]"
+    );
+
+    for detail in [Detail::Overview, Detail::Details, Detail::All] {
+        assert_eq!(
+            count(
+                &card,
+                0,
+                detail,
+                detail,
+                detail.edit_diffs_expanded(),
+                &theme(),
+                100,
+                true
+            ),
+            render_card(&card, detail).len(),
+            "count matches render at {detail:?}"
+        );
+    }
+}
+
+#[test]
 fn sent_agent_message_receipts_share_the_viewer_relative_arrow() {
     // Both receipt kinds render the shared `Agent message` label with
     // the outgoing `↑` arrow (the operator's 2026-09-25 directive).
@@ -265,6 +369,7 @@ fn running_cell_summary_ticks_live_elapsed() {
         0,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         100,
         true,
@@ -302,6 +407,7 @@ fn running_cell_long_preview_keeps_live_duration_visible() {
         0,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         80,
         true,
@@ -365,6 +471,7 @@ fn aborted_cell_never_renders_done_from_a_stale_exit_code() {
         0,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         100,
         true,
@@ -427,7 +534,16 @@ fn shown_image_counts_render_below_the_cell() {
 #[test]
 fn hidden_image_counts_stay_hidden_with_no_rows() {
     let card = image_cell_card();
-    let lines = render(&card, 0, Detail::All, Detail::All, &theme(), 100, false);
+    let lines = render(
+        &card,
+        0,
+        Detail::All,
+        Detail::All,
+        true,
+        &theme(),
+        100,
+        false,
+    );
     let flat: Vec<String> = lines.iter().map(text_of).collect();
     assert!(
         flat.iter().any(|row| row.contains("1 image hidden")),
@@ -515,6 +631,7 @@ fn transcript_reads_render_one_summary_row_below_the_summary() {
             0,
             Detail::Overview,
             Detail::Overview,
+            false,
             &theme(),
             100,
             true,
@@ -528,8 +645,27 @@ fn transcript_reads_render_one_summary_row_below_the_summary() {
         );
         for detail in [Detail::Overview, Detail::All] {
             assert_eq!(
-                count(&card, 0, detail, detail, &theme(), 100, true),
-                render(&card, 0, detail, detail, &theme(), 100, true).len(),
+                count(
+                    &card,
+                    0,
+                    detail,
+                    detail,
+                    detail.edit_diffs_expanded(),
+                    &theme(),
+                    100,
+                    true
+                ),
+                render(
+                    &card,
+                    0,
+                    detail,
+                    detail,
+                    detail.edit_diffs_expanded(),
+                    &theme(),
+                    100,
+                    true
+                )
+                .len(),
                 "the row count matches the painted rows"
             );
         }
@@ -590,13 +726,23 @@ fn edit_diffs_collapse_to_a_file_summary_line_in_overview() {
         0,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         40,
         true,
     );
     assert_eq!(trimmed_rows(&lines), summary);
     // A click-expanded card keeps the conversation level's collapsed diff.
-    let toggled = render(&card, 0, Detail::All, Detail::Overview, &theme(), 40, true);
+    let toggled = render(
+        &card,
+        0,
+        Detail::All,
+        Detail::Overview,
+        false,
+        &theme(),
+        40,
+        true,
+    );
     assert!(!trimmed_rows(&toggled)
         .iter()
         .any(|row| row.contains("10 + x = 2")));
@@ -610,6 +756,7 @@ fn edit_diffs_expand_to_numbered_rows_in_details() {
         0,
         Detail::Details,
         Detail::Details,
+        true,
         &theme(),
         40,
         true,
@@ -638,6 +785,7 @@ fn edit_diffs_expand_to_numbered_rows_in_details() {
             0,
             Detail::Details,
             Detail::Details,
+            true,
             &theme(),
             40,
             true
@@ -658,6 +806,7 @@ fn an_aborted_cell_freezes_its_duration_from_card_timestamps() {
         0,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         100,
         true,
@@ -667,6 +816,7 @@ fn an_aborted_cell_freezes_its_duration_from_card_timestamps() {
         10,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         100,
         true,

@@ -29,8 +29,15 @@
 //! dispatch classes them as injected-prompt rows (turn prompts). The
 //! notices still drive their turn (the daemon's `followUp` notice action is
 //! unchanged); only the transcript row's class moves.
+//!
+//! The inbox notice rows (`inbox_notice`: the daemon agent-inbox arrival
+//! and reminder notices) render in their own class — daemon-attributed
+//! mail, never user input. Collapsed, a run of consecutive notices paints
+//! one dim counter line (`inbox_counter`); expanded, each notice paints the
+//! envelope summary line over its notice text.
 
 pub(crate) mod geometry;
+pub(crate) mod inbox_counter;
 pub(crate) use geometry::agent_message_body_count;
 pub(crate) mod injected_prompt;
 pub(crate) mod refinement;
@@ -44,18 +51,20 @@ pub use injected_prompt::{InjectedPromptKind, InjectedPromptRow};
 
 use crate::chat::{ChatEntry, StatusKind};
 use crate::theme::ThemeColor;
+use pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE;
+pub use pa_types::inbox_notice::{
+    AGENT_MESSAGE_CUSTOM_TYPE, ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE,
+    ASYNC_BASH_COMPLETION_CUSTOM_TYPE, FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE,
+    HEARTBEAT_PROMPT_CUSTOM_TYPE, RLM_CHILD_FAILURE_CUSTOM_TYPE,
+    RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
+};
 use serde_json::Value;
 
 /// Custom types with a dedicated component (pa-core owns the engine-side
 /// vocabulary, the render dispatch owns these).
-pub const AGENT_MESSAGE_CUSTOM_TYPE: &str = "agent_message";
-pub const HEARTBEAT_PROMPT_CUSTOM_TYPE: &str = "heartbeat_prompt";
 pub const GOAL_CONTEXT_CUSTOM_TYPE: &str = "goal_context";
 pub const IPYTHON_STATE_RESTORED_CUSTOM_TYPE: &str = "ipython_state_restored";
 pub const PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE: &str = "python_skills_unavailable";
-pub const RLM_CHILD_FAILURE_CUSTOM_TYPE: &str = "rlm_child_failure";
-pub const RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE: &str = "rlm_child_terminal_notice";
-pub const ASYNC_BASH_COMPLETION_CUSTOM_TYPE: &str = "async_bash_completion";
 pub const COMPACTION_OUTCOME_CUSTOM_TYPE: &str = "compaction_outcome";
 pub const REFINEMENT_OUTCOME_CUSTOM_TYPE: &str = "refinement_outcome";
 /// The durable single-line outcome of one provider-retry episode (SANCTIONED DIVERGENCE,
@@ -66,6 +75,8 @@ pub const PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE: &str = "provider_retry_outcome";
 pub const MODEL_PROMPT_ERROR_CUSTOM_TYPE: &str = "model_prompt_error";
 /// Wire twin of `pa_core::session_engine::skill_problems_notice::SKILL_PROBLEMS_CUSTOM_TYPE`.
 pub const SKILL_PROBLEMS_CUSTOM_TYPE: &str = "skill_problems";
+/// Wire twin of `pa_core::session_engine::model_resolution_notice::MODEL_RESOLUTION_WARNING_CUSTOM_TYPE`.
+pub const MODEL_RESOLUTION_WARNING_CUSTOM_TYPE: &str = "model_resolution_warning";
 
 /// Which agent-message side a row renders: the received transcript rows, or the
 /// sent/queued ipython cell receipts. The direction word folds into the
@@ -101,14 +112,32 @@ pub struct AgentMessageRow {
     pub message: String,
 }
 
-/// One background-shell completion row, standalone form (the TS live path attaches
-/// the completion to a tool card, which the Rust engine never emits).
+/// One inbox-notice row: the daemon's inbox system announcing waiting
+/// machine messages. Collapsed, a run of consecutive notices paints one dim
+/// counter line; expanded, each notice paints the summary line (the inbox
+/// system and how many messages are new or unread) over the notice text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxNoticeRow {
+    /// `details.class`: `arrival` or `reminder`.
+    pub class: String,
+    /// `details.count`: the number the notice announces; absent on rows
+    /// journaled before the field existed.
+    pub count: Option<u64>,
+    /// The notice text (the row's content; the model-visible prompt).
+    pub text: String,
+}
+
+/// One background completion row, standalone form (the TS live path attaches
+/// the completion to a tool card, which the Rust engine never emits): a
+/// background shell command's or an auto-backgrounded cell's. Collapsed it
+/// paints the one summary line; expanded, the notice text below it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShellCompletionRow {
-    pub pid: Option<i64>,
-    pub exit_code: Option<i64>,
+    /// The summary after the mark (`Background shell command finished`).
+    pub label: String,
+    pub failed: bool,
     pub worker_header: Option<(String, ThemeColor)>,
-    /// Expanded text: shell output, or the Claude preview when available.
+    /// Expanded text: notice content, or the Claude preview when available.
     pub content: String,
 }
 
@@ -161,8 +190,9 @@ pub struct CustomPanelRow {
 /// The transcript entries for one `custom`-role message, mirroring the TS
 /// dispatch order: slash rows, compaction and refinement outcomes, agent
 /// messages (the received agent-message rows and the RLM child status
-/// notices, the same class), shell completions, injected prompts, then the
-/// generic panel. Non-display rows render nothing.
+/// notices, the same class), the inbox notices (Rust-only, their own row
+/// class), shell completions, injected prompts, then the generic panel.
+/// Non-display rows render nothing.
 pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
     use pa_types::slash_commands::{
         SESSION_SLASH_COMMAND_CUSTOM_TYPE, SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE,
@@ -197,7 +227,9 @@ pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
                 },
             }]
         }
-        MODEL_PROMPT_ERROR_CUSTOM_TYPE | SKILL_PROBLEMS_CUSTOM_TYPE => vec![ChatEntry::Status {
+        MODEL_PROMPT_ERROR_CUSTOM_TYPE
+        | SKILL_PROBLEMS_CUSTOM_TYPE
+        | MODEL_RESOLUTION_WARNING_CUSTOM_TYPE => vec![ChatEntry::Status {
             text: content,
             kind: crate::chat::StatusKind::Warning,
         }],
@@ -206,8 +238,18 @@ pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
             || vec![generic_panel_entry(custom_type, message)],
             |entry| vec![entry],
         ),
+        INBOX_NOTICE_CUSTOM_TYPE => inbox_notice_entry(message, details).map_or_else(
+            || vec![generic_panel_entry(custom_type, message)],
+            |entry| vec![entry],
+        ),
         ASYNC_BASH_COMPLETION_CUSTOM_TYPE => vec![ChatEntry::ShellCompletion(Box::new(
             shell_completion_row(message, details),
+        ))],
+        ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE => vec![ChatEntry::ShellCompletion(Box::new(
+            cell_completion_row(message, details),
+        ))],
+        FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE => vec![ChatEntry::ShellCompletion(Box::new(
+            factory_progress_row(message, details),
         ))],
         HEARTBEAT_PROMPT_CUSTOM_TYPE
         | GOAL_CONTEXT_CUSTOM_TYPE
@@ -353,6 +395,18 @@ fn agent_message_entry(details: &Value) -> Option<ChatEntry> {
     })))
 }
 
+/// The inbox notice decodes with its class and count: a row missing the
+/// class string falls through to the generic box (the file's dispatch
+/// rule for malformed details).
+fn inbox_notice_entry(message: &Value, details: &Value) -> Option<ChatEntry> {
+    let class = details.get("class").and_then(Value::as_str)?;
+    Some(ChatEntry::InboxNotice(Box::new(InboxNoticeRow {
+        class: class.to_string(),
+        count: details.get("count").and_then(Value::as_u64),
+        text: custom_content_text(message),
+    })))
+}
+
 /// One RLM child status notice (`rlm_child_terminal_notice` /
 /// `rlm_child_failure`) as the subagent-mail row: the child that exited is
 /// the mail's counterpart, the notice text is the body (the full content,
@@ -411,33 +465,103 @@ fn shell_completion_row(message: &Value, details: &Value) -> ShellCompletionRow 
         worker["name"].as_str().filter(|s| !s.trim().is_empty()),
         status,
     ) {
-        ShellCompletionRow {
+        return ShellCompletionRow {
             worker_header: Some((format!("{mark} Claude Code · {name} · {status}"), color)),
-            pid,
-            exit_code,
+            label: format!("Claude Code · {name} · {status}"),
+            failed: status == "failed",
             content: worker["preview"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .map_or_else(|| custom_content_text(message), str::to_owned),
-        }
-    } else if valid {
-        ShellCompletionRow {
+        };
+    }
+    if !valid {
+        return ShellCompletionRow {
             worker_header: None,
-            pid,
-            exit_code,
-            content: custom_content_text(message),
-        }
-    } else {
-        ShellCompletionRow {
-            worker_header: None,
-            pid: None,
-            exit_code: None,
+            label: "Background shell command finished".to_string(),
+            failed: false,
             content: match message.get("content") {
                 Some(Value::String(_)) => custom_content_text(message),
                 Some(value) => serde_json::to_string(value).unwrap_or_default(),
                 None => String::new(),
             },
-        }
+        };
+    }
+    let failed = exit_code != Some(0);
+    ShellCompletionRow {
+        worker_header: None,
+        label: match exit_code {
+            Some(code) if failed => format!("Background shell command failed \u{b7} exit {code}"),
+            _ => "Background shell command finished".to_string(),
+        },
+        failed,
+        content: custom_content_text(message),
+    }
+}
+
+/// One auto-backgrounded cell's completion: the summary names the outcome
+/// and duration from the details; expanded, the notice text (header plus
+/// output tail) and one metadata row per image block.
+fn cell_completion_row(message: &Value, details: &Value) -> ShellCompletionRow {
+    let status = details
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("ok");
+    let mut label = match status {
+        "ok" => "Background cell finished",
+        "aborted" => "Background cell aborted",
+        _ => "Background cell failed",
+    }
+    .to_string();
+    if let Some(duration_ms) = details.get("durationMs").and_then(Value::as_f64) {
+        label.push_str(" \u{b7} ");
+        label.push_str(&crate::tool_card::ipython_details::format_duration(
+            duration_ms,
+        ));
+    }
+    let content = match message.get("content") {
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .map(|block| {
+                if block.get("type").and_then(Value::as_str) == Some("image") {
+                    crate::tool_card::image_block_row_text(block)
+                } else {
+                    block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => custom_content_text(message),
+    };
+    ShellCompletionRow {
+        worker_header: None,
+        label,
+        failed: status != "ok",
+        content,
+    }
+}
+
+/// One factory run milestone: the summary names the milestone kind and the
+/// run (`Factory run finished · run-1`); only `finished` reads as success.
+fn factory_progress_row(message: &Value, details: &Value) -> ShellCompletionRow {
+    let kind = details
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("progress");
+    let mut label = format!("Factory run {}", kind.replace('_', " "));
+    if let Some(run_id) = details.get("runId").and_then(Value::as_str) {
+        label.push_str(" \u{b7} ");
+        label.push_str(run_id);
+    }
+    ShellCompletionRow {
+        worker_header: None,
+        label,
+        failed: kind != "finished",
+        content: custom_content_text(message),
     }
 }
 
@@ -748,17 +872,24 @@ mod tests {
 
     #[test]
     fn shell_completion_decodes_details() {
-        let entries = decoded(&json!({
-            "role": "custom",
-            "customType": ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
-            "content": "[bash-done pid:4371 exit:0]\n\nCommand: \"ls\"",
-            "display": true,
-            "details": { "pid": 4371, "command": "ls", "exitCode": 0 },
-        }));
+        let completion = |details: serde_json::Value| {
+            decoded(&json!({
+                "role": "custom",
+                "customType": ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
+                "content": "[bash-done pid:4371 exit:0]\n\nCommand: \"ls\"",
+                "display": true,
+                "details": details,
+            }))
+        };
         assert!(matches!(
-            entries.as_slice(),
+            completion(json!({ "pid": 4371, "command": "ls", "exitCode": 0 })).as_slice(),
             [ChatEntry::ShellCompletion(row)]
-                if row.pid == Some(4371) && row.exit_code == Some(0)
+                if row.label == "Background shell command finished" && !row.failed
+        ));
+        assert!(matches!(
+            completion(json!({ "pid": 4371, "command": "ls", "exitCode": 2 })).as_slice(),
+            [ChatEntry::ShellCompletion(row)]
+                if row.label == "Background shell command failed \u{b7} exit 2" && row.failed
         ));
         // An invalid details block keeps the default finished row and the JSON
         // content fallback.
@@ -772,7 +903,74 @@ mod tests {
         assert!(matches!(
             entries.as_slice(),
             [ChatEntry::ShellCompletion(row)]
-                if row.pid.is_none() && row.exit_code.is_none()
+                if row.label == "Background shell command finished"
+                    && !row.failed
+                    && row.content.starts_with("[{")
+        ));
+    }
+
+    #[test]
+    fn cell_completion_decodes_into_the_shell_completion_row() {
+        // The full-row lane's rich completion: the summary carries the
+        // outcome and duration, the body the notice text and one metadata
+        // row per image.
+        let entries = decoded(&json!({
+            "role": "custom",
+            "customType": ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE,
+            "content": [
+                { "type": "text", "text": "[cell-done id:c1 status:ok duration:339.9s]\n\nplotted" },
+                { "type": "image", "data": "iVBORwAAAAAAAAAAAAAAAAAAAEAAAAAg", "mimeType": "image/png" },
+            ],
+            "display": true,
+            "details": { "cellId": "c1", "status": "ok", "durationMs": 339_900, "reason": "wait-budget:60000" },
+        }));
+        let [ChatEntry::ShellCompletion(row)] = entries.as_slice() else {
+            panic!("{entries:?}");
+        };
+        assert_eq!(row.label, "Background cell finished \u{b7} 339.9s");
+        assert!(!row.failed);
+        assert_eq!(
+            row.content,
+            "[cell-done id:c1 status:ok duration:339.9s]\n\nplotted\n[image/png \u{b7} 64\u{d7}32]"
+        );
+        let entries = decoded(&json!({
+            "role": "custom",
+            "customType": ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE,
+            "content": "[cell-done id:c2 status:error duration:1.2s]\n\nValueError: boom",
+            "display": true,
+            "details": { "cellId": "c2", "status": "error", "durationMs": 1_200, "reason": "interrupted" },
+        }));
+        assert!(matches!(
+            entries.as_slice(),
+            [ChatEntry::ShellCompletion(row)]
+                if row.label == "Background cell failed \u{b7} 1.2s"
+                    && row.failed
+                    && row.content.ends_with("ValueError: boom")
+        ));
+    }
+
+    #[test]
+    fn factory_progress_decodes_into_the_shell_completion_row() {
+        let progress = |kind: &str| {
+            decoded(&json!({
+                "role": "custom",
+                "customType": FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE,
+                "content": format!("[factory-progress run:run-1] {kind}: all nodes settled"),
+                "display": true,
+                "details": { "runId": "run-1", "kind": kind, "detail": "all nodes settled" },
+            }))
+        };
+        assert!(matches!(
+            progress("finished").as_slice(),
+            [ChatEntry::ShellCompletion(row)]
+                if row.label == "Factory run finished \u{b7} run-1" && !row.failed
+        ));
+        assert!(matches!(
+            progress("budget_exceeded").as_slice(),
+            [ChatEntry::ShellCompletion(row)]
+                if row.label == "Factory run budget exceeded \u{b7} run-1"
+                    && row.failed
+                    && row.content == "[factory-progress run:run-1] budget_exceeded: all nodes settled"
         ));
     }
 
@@ -788,6 +986,82 @@ mod tests {
             "details": { "id": "", "message": "" },
         }));
         assert!(matches!(entries.as_slice(), [ChatEntry::AgentMessage(_)]));
+    }
+
+    /// The inbox notices decode to their own class: the class and count
+    /// ride the row, the notice text is the body (the class assertion is
+    /// the mutation pin — routing the type back through the user or
+    /// injected-prompt arms fails it). A row journaled before `count`
+    /// existed decodes without it.
+    #[test]
+    fn inbox_notice_rows_decode_with_class_count_and_body() {
+        let arrival = "[inbox 19:14 UTC] 1 new message (bash-done); total waiting: 1. Read them with rlm.inbox.read().";
+        let reminder = "[inbox reminder] 2 messages still waiting (oldest waited 5m) \u{2014} rlm.inbox.read()";
+        for (class, text, count) in [
+            ("arrival", arrival, Some(1)),
+            ("reminder", reminder, Some(2)),
+            ("reminder", reminder, None),
+        ] {
+            let mut details = json!({ "sender": "Agent inbox", "class": class });
+            if let Some(count) = count {
+                details["count"] = json!(count);
+            }
+            let entries = decoded(&json!({
+                "role": "custom",
+                "customType": INBOX_NOTICE_CUSTOM_TYPE,
+                "content": text,
+                "display": true,
+                "details": details,
+                "timestamp": 1_730_000_000_000u64,
+            }));
+            assert_eq!(
+                entries,
+                vec![ChatEntry::InboxNotice(Box::new(InboxNoticeRow {
+                    class: class.to_string(),
+                    count,
+                    text: text.to_string(),
+                }))],
+                "{class} notice row"
+            );
+        }
+    }
+
+    /// A display:false inbox notice renders nothing (the shared early
+    /// return).
+    #[test]
+    fn inbox_notice_display_false_renders_nothing() {
+        let entries = decoded(&json!({
+            "role": "custom",
+            "customType": INBOX_NOTICE_CUSTOM_TYPE,
+            "content": "[inbox 19:14 UTC] 1 new message (bash-done)",
+            "display": false,
+            "details": { "sender": "Agent inbox", "class": "arrival" },
+        }));
+        assert!(entries.is_empty(), "{entries:?}");
+    }
+
+    /// Malformed details (a missing or non-string class) fall through to
+    /// the generic box, the file's dispatch rule.
+    #[test]
+    fn inbox_notice_malformed_details_fall_to_the_generic_panel() {
+        for details in [
+            json!({ "sender": "Agent inbox" }),
+            json!({ "sender": "Agent inbox", "class": null }),
+        ] {
+            let entries = decoded(&json!({
+                "role": "custom",
+                "customType": INBOX_NOTICE_CUSTOM_TYPE,
+                "content": "[inbox 19:14 UTC] 1 new message",
+                "display": true,
+                "details": details,
+            }));
+            assert!(
+                matches!(entries.as_slice(), [ChatEntry::CustomPanel(row)]
+                    if row.custom_type == INBOX_NOTICE_CUSTOM_TYPE
+                        && row.content == "[inbox 19:14 UTC] 1 new message"),
+                "{details} must fall to the generic box: {entries:?}"
+            );
+        }
     }
 
     #[test]
@@ -896,13 +1170,18 @@ mod tests {
         };
         let shell = ShellCompletionRow {
             worker_header: None,
-            pid: None,
-            exit_code: Some(0),
+            label: "Background shell command finished".to_string(),
+            failed: false,
             content: body.clone(),
         };
         let panel = CustomPanelRow {
             custom_type: "notice".to_string(),
             content: body.clone(),
+        };
+        let inbox = InboxNoticeRow {
+            class: "arrival".to_string(),
+            count: Some(1),
+            text: body.clone(),
         };
         let compacted = format!(" {body}");
         // (collapsed rows + their expected text, expanded rows, expanded
@@ -924,10 +1203,16 @@ mod tests {
             ),
             (
                 Some((
-                    injected_prompt::render_injected_prompt(&goal, Detail::Overview, &theme, 60),
+                    injected_prompt::render_injected_prompt(
+                        &goal,
+                        Detail::Overview,
+                        &theme,
+                        60,
+                        true,
+                    ),
                     vec!["", " Goal continuation \u{b7} Ship."],
                 )),
-                injected_prompt::render_injected_prompt(&goal, Detail::All, &theme, 60),
+                injected_prompt::render_injected_prompt(&goal, Detail::All, &theme, 60, true),
                 vec!["", " Goal continuation \u{b7} Ship."],
             ),
             (
@@ -942,6 +1227,11 @@ mod tests {
                 None,
                 render::render_custom_panel(&panel, &theme, 60),
                 vec!["", " [notice]"],
+            ),
+            (
+                None,
+                render::render_inbox_notice(&inbox, &theme, 60, true),
+                vec!["", " \u{2709} Agent inbox \u{b7} 1 new message"],
             ),
             (
                 Some((

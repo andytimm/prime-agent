@@ -9,6 +9,7 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
         "agent_messages_pause",
         "agent_messages_clear",
         "bash_consumed",
+        "inbox_drain",
         "abort",
     ] {
         for state in ["last", "busy", "remaining"] {
@@ -34,14 +35,14 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
             worker.roster_pushes = roster_pushes;
             // Represent a run whose AgentEnd retained its note for queued work.
             *engine.note.lock().unwrap() = Some("checking deployment".to_string());
-            worker.register_prompt_admission("owned-note");
+            worker.register_prompt_admission("owned-note", None);
             assert!(worker.prompt_admissions.commit("owned-note"));
             {
                 let mut core = worker.core.lock().unwrap();
                 core.created = true;
                 core.busy = state == "busy";
                 core.queued_input_suspended = true;
-                if command != "bash_consumed" {
+                if !matches!(command, "bash_consumed" | "inbox_drain") {
                     let mut row = queued_prompt("withdraw me", TurnPolicy::Queued);
                     row.admission_id = Some("owned-note".to_string());
                     if command.starts_with("agent_messages_") {
@@ -62,18 +63,56 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
                 admit_kernel_notice(
                     &worker.recovery,
                     &worker.core,
-                    &Arc::new(Notify::new()),
+                    &Arc::new(crate::worker::WorkNotify::new(Arc::default())),
                     crate::engine::KernelNotice::bash_completion(4321, "fixture command", 0),
                     || false,
                 );
                 withdraw_bash_completion_notice(
                     &worker.recovery,
                     &worker.core,
+                    /*inbox*/
+                    None, // The direct steering lane carries no inbox store.
                     &crate::engine::BashConsumedNotice {
                         pid: 4321,
                         command: "fixture command".to_string(),
                     },
                     Some(engine.as_ref()),
+                );
+            } else if command == "inbox_drain" {
+                // THE DRAIN SWEEP'S CLEAR: a background kernel task's
+                // `rlm.inbox.read` drained the store and fired the sweep
+                // while the queued wake row was the session's last work —
+                // the clear belongs to that sweep, at the drain.
+                let inbox = Arc::new(pa_core::session_engine::inbox::SessionInbox::in_memory());
+                let arrivals: pa_core::session_engine::inbox::InboxArrivals =
+                    Arc::new(Mutex::new(Vec::new()));
+                let _ = admit_inbox_notice(
+                    &worker.recovery,
+                    &worker.core,
+                    &Arc::new(crate::worker::WorkNotify::new(Arc::default())),
+                    &inbox,
+                    &arrivals,
+                    pa_core::session_engine::inbox::InboxNotice {
+                        class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+                        sender: Some("fixture command".to_string()),
+                        text: "[bash-done pid:4321 exit:0]".to_string(),
+                        meta: json!({ "pid": 4321, "command": "fixture command", "exitCode": 0 }),
+                    },
+                    Lane::Steering,
+                    || false,
+                    None,
+                );
+                assert_eq!(
+                    inbox.drain().len(),
+                    1,
+                    "{command}/{state}: the read drained the waiting message"
+                );
+                withdraw_drained_inbox_notice(
+                    &worker.recovery,
+                    &worker.core,
+                    &arrivals,
+                    &inbox,
+                    engine.as_ref(),
                 );
             } else {
                 let payload = match command {
@@ -168,7 +207,7 @@ async fn headless_completion_counts_the_bash_lane() {
     admit_kernel_notice(
         &worker.recovery,
         &worker.core,
-        &Arc::new(Notify::new()),
+        &Arc::new(crate::worker::WorkNotify::new(Arc::default())),
         crate::engine::KernelNotice::bash_completion(4321, "fixture command", 0),
         || false,
     );
@@ -188,6 +227,8 @@ async fn headless_completion_counts_the_bash_lane() {
     withdraw_bash_completion_notice(
         &worker.recovery,
         &worker.core,
+        /*inbox*/
+        None, // The direct steering lane carries no inbox store.
         &crate::engine::BashConsumedNotice {
             pid: 4321,
             command: "fixture command".to_string(),

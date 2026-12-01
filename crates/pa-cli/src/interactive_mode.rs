@@ -20,6 +20,7 @@ use pa_tui::interactive::{
 
 mod daemon;
 
+pub(crate) use daemon::is_current_daemon;
 pub use daemon::{ensure_daemon_running, ensure_daemon_running_with};
 
 mod onboarding;
@@ -498,9 +499,6 @@ fn build_tui_options(
             // The worker clamps `--thinking` to the model's levels.
             thinking: config.thinking,
         },
-        // The raw `--models` patterns ride the create config (the daemon
-        // owns the resolution).
-        models: config.models.clone(),
         no_session: options.session.no_session,
         session,
         initial_message: options.initial_message.clone(),
@@ -516,7 +514,7 @@ fn build_tui_options(
         version: crate::config::version().to_string(),
         onboarding,
         telemetry_disabled: crate::mode::create_telemetry_disabled(config),
-        // `/mcp login` / `/mcp logout`: the client-side auth flows run in
+        // MCP connect flows opened from `/mcp` run in
         // this process (the TS interactive client's placement) and persist
         // through the shared auth store the daemon's sessions read.
         client_auth: Some(pa_tui::client_auth::ClientAuthCommandsHandle(

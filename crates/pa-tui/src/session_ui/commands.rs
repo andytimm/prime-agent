@@ -2,7 +2,7 @@
 //! command-catalog refresh/fold, and the shared connection-state read.
 use super::{
     create_session, effort_picker, info_commands, terminal_columns, AgentView, AuthSelectorKind,
-    ChatEntry, CommandCatalogUpdate, DaemonCommand, DockFold, Duration, InfoContent, Map,
+    ChatEntry, CommandCatalogUpdate, DaemonCommand, DockFold, Duration, InfoContent, Map, Overlay,
     PendingConfirm, RebuildKind, Result, SessionUi, SlashCommandExecution, SlashCommandRegistry,
     StatusKind, SubmitBehavior, Value, UI_REQUEST_TIMEOUT_MS,
 };
@@ -224,7 +224,7 @@ impl SessionUi {
                     .map(str::to_string);
                 match effort_picker::effort_command(&levels, current.as_deref(), &resolved.args) {
                     effort_picker::EffortCommandOutcome::Open(picker) => {
-                        view.choice_picker = Some(picker);
+                        view.overlay = Some(Overlay::ChoicePicker(picker));
                         self.track_feature_outcome("effort", "initiated", None);
                     }
                     effort_picker::EffortCommandOutcome::Unsupported => {
@@ -398,7 +398,7 @@ impl SessionUi {
                             return Ok(());
                         }
                         self.note(
-                            "The factory is enabled. Restart the client to surface the factory group (the factory page and the agent-side factory API follow the same gate).",
+                            "The factory is enabled. Restart the client to surface the machines group (the machines page and the agent-side factory API follow the same gate).",
                             view,
                         );
                     }
@@ -439,7 +439,7 @@ impl SessionUi {
                                 let them = if live == 1 { "it" } else { "them" };
                                 self.error_row(
                                     &format!(
-                                        "Cannot disable the factory while {live} {runs} still live — stop {them} first (the factory page's stop action or rlm.factory.stop), then /factory off."
+                                        "Cannot disable the factory while {live} {runs} still live — stop {them} first (the run page's stop action or rlm.factory.stop), then /factory off."
                                     ),
                                     view,
                                 );
@@ -463,9 +463,14 @@ impl SessionUi {
                             return Ok(());
                         }
                         self.note(
-                            "The factory is disabled. The factory group and page disappear on the next client start.",
+                            "The factory is disabled. The machines group and page disappear on the next client start.",
                             view,
                         );
+                    }
+                    // Bare `/factory` opens the machines page wherever the
+                    // daemon advertises the lane; without it, the status.
+                    "" if self.factory_activity_supported() => {
+                        self.open_factory_page(view, /*user_initiated*/ true);
                     }
                     "" | "status" => {
                         let Some(settings) = &self.client_settings else {
@@ -534,11 +539,13 @@ impl SessionUi {
                 view.editor.set_text("");
                 // The message is hand-wrapped to fit the panel rows (the
                 // confirm renders each line truncated, never wrapped).
-                view.confirm = Some(crate::confirm::ConfirmPanel::yes_no(
-                    "Update Prime Agent",
-                    "Update installs the latest Prime Agent build;\nyour sessions and configuration (~/.prime/agent) are never touched.\n\nThe update runs in the background — restart prime-agent after it\nfinishes to run the new build.",
-                ));
-                self.pending_confirm = Some(PendingConfirm::Update);
+                view.overlay = Some(Overlay::Confirm {
+                    panel: crate::confirm::ConfirmPanel::yes_no(
+                        "Update Prime Agent",
+                        "Update installs the latest Prime Agent build;\nyour sessions and configuration (~/.prime/agent) are never touched.\n\nThe update runs in the background — restart prime-agent after it\nfinishes to run the new build.",
+                    ),
+                    pending: PendingConfirm::Update,
+                });
                 self.dirty = true;
             }
             // The auth flows run in the client process; other management subcommands
@@ -550,7 +557,7 @@ impl SessionUi {
                 self.open_mcp_view("/plugins", view, "").await?;
                 let search = resolved.args.trim();
                 if !search.is_empty() {
-                    if let Some(mcp) = view.mcp_view.as_mut() {
+                    if let Some(Overlay::Mcp(mcp)) = view.overlay.as_mut() {
                         mcp.paste(search);
                     }
                 }

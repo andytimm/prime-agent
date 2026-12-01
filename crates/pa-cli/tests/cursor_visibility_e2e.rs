@@ -436,6 +436,7 @@ fn spawn_child(socket: &std::path::Path, slave: &OwnedFd) -> Child {
     command
         .arg("--exact")
         .arg("cursor_child_mode")
+        .args(["--color", "never"])
         .env(CHILD_SOCKET_ENV, socket)
         .env_remove("TMUX")
         .stdin(slave_as_stdio(slave))
@@ -454,7 +455,6 @@ fn slave_as_stdio(slave: &OwnedFd) -> Stdio {
 
 fn child_options(socket: PathBuf) -> InteractiveOptions {
     InteractiveOptions {
-        models: None,
         socket_path: socket,
         cwd: PathBuf::from("/tmp"),
         session_dir: None,

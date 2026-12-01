@@ -1025,10 +1025,9 @@ fn agent_engine_reports_model_resolution_failures() {
             true
         },
     );
-    assert_eq!(events.len(), 2);
-    assert!(matches!(&events[0], EngineEvent::UserMessage(_)));
-    let EngineEvent::Done(Err(error)) = &events[1] else {
-        panic!("expected error done");
+    // Resolution failed before core admission: no accepted user row is emitted.
+    let [EngineEvent::Done(Err(error))] = events.as_slice() else {
+        panic!("expected only the pre-admission error, got {events:?}");
     };
     assert!(error.contains("Unknown provider"));
 }
@@ -1242,10 +1241,6 @@ async fn private_default_create_worker(
         json!({
             "defaultProvider": "prime-inference",
             "defaultModel": "internal/glm-5.3-fast",
-            "enabledModels": [
-                "prime-inference/z-ai/glm-5.3",
-                "prime-inference/internal/glm-5.3-fast",
-            ]
         })
         .to_string(),
     )
@@ -1268,50 +1263,8 @@ async fn private_default_create_worker(
     ))
 }
 
-async fn create_state(worker: &crate::worker::Worker, dir: &std::path::Path) -> Value {
-    let created = worker
-        .dispatch(
-            "create",
-            &json!({ "sessionPath": dir.join("race-session.jsonl"), "cwd": dir }),
-        )
-        .await;
-    assert!(created.success, "create failed: {created:?}");
-    let state = worker
-        .dispatch(
-            "get_connection_state",
-            &json!({ "activeSessionId": "race-create" }),
-        )
-        .await;
-    state.data.expect("state data")
-}
-
 #[tokio::test]
-async fn a_fresh_scoped_create_waits_for_the_private_default() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let pi = pi_payload();
-    let layer_a = json!({ "schemaVersion": 1, "models": [] }).to_string();
-    let worker = private_default_create_worker(
-        dir.path(),
-        vec![
-            catalog_ok_json(&layer_a),
-            catalog_ok_json(&pi),
-            catalog_ok_json(&pi),
-        ],
-    )
-    .await;
-    let data = create_state(&worker, dir.path()).await;
-    assert_eq!(
-        data["model"]["provider"], "prime-inference",
-        "the session runs on the provider default: {data}"
-    );
-    assert_eq!(
-        data["model"]["id"], "internal/glm-5.3-fast",
-        "the private default the patterns scope in wins the startup pick: {data}"
-    );
-}
-
-#[tokio::test]
-async fn a_fresh_scoped_create_falls_back_with_a_recorded_message() {
+async fn a_fresh_create_falls_back_with_a_recorded_message() {
     for no_session in [false, true] {
         let dir = tempfile::TempDir::new().unwrap();
         let worker = private_default_create_worker(dir.path(), Vec::new()).await;
@@ -1333,7 +1286,7 @@ async fn a_fresh_scoped_create_falls_back_with_a_recorded_message() {
         let data = state.data.expect("state data");
         assert_eq!(
             data["model"]["id"], "z-ai/glm-5.3",
-            "the fallback is the first scoped model: {data}"
+            "the fallback is the featured default: {data}"
         );
         assert_eq!(
             summary["modelFallbackMessage"],
@@ -1377,29 +1330,115 @@ async fn a_fresh_scoped_create_falls_back_with_a_recorded_message() {
     }
 }
 
+/// A flagged selection the catalog misses runs on a custom id: its warning
+/// shows as one display-only row across turns; an exact selection shows none.
 #[test]
-fn an_explicit_scope_with_no_matches_does_not_warn_about_an_excluded_default() {
+fn an_inexact_model_selection_shows_one_warning_row_across_turns() {
+    let _faux = FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registration =
+        pa_ai::faux::register_faux_provider(pa_ai::faux::RegisterFauxProviderOptions {
+            api: Some("faux".to_string()),
+            ..Default::default()
+        });
+    registration.set_repeat_last_response(true);
+    registration.set_responses(vec![pa_ai::faux::FauxResponseStep::Message(
+        pa_ai::faux::faux_assistant_text_message(
+            "ok",
+            pa_ai::faux::FauxAssistantMessageOptions::default(),
+        ),
+    )]);
+    for (model_id, expected_rows) in [("claude-opus-4-7", 0), ("no-such-model", 1)] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        // The provider's default model is the template an unknown id rebuilds on.
+        std::fs::write(
+            agent_dir.join("models.json"),
+            json!({
+                "providers": {
+                    "anthropic": {
+                        "api": "faux", "baseUrl": "http://localhost:0", "apiKey": "sk-faux",
+                        "models": [{
+                            "id": "claude-opus-4-7", "name": "Opus",
+                            "contextWindow": 128_000, "maxTokens": 16384,
+                        }],
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let engine = Arc::new(
+            AgentSessionEngine::new(AgentEngineConfig {
+                cwd: dir.path().to_path_buf(),
+                agent_dir,
+                provider: Some("anthropic".to_string()),
+                model: Some(model_id.to_string()),
+                api_key: Some("sk-faux".to_string()),
+                thinking: None,
+                session_dir: None,
+                session_file: None,
+                faux_script: None,
+                supervisor_link: None,
+                telemetry_disabled: Some(true),
+                cron_store: None,
+                queued_steering_probe: None,
+            })
+            .unwrap(),
+        );
+        engine.register_arc();
+        let mut events = Vec::new();
+        admit(&engine, "one".to_string(), &mut events);
+        admit(&engine, "two".to_string(), &mut events);
+        assert_eq!(assistant_texts(&events), vec!["ok", "ok"], "{model_id}");
+        let rows = events
+            .iter()
+            .filter(|event| {
+                matches!(event, EngineEvent::CustomMessage(row) if row["customType"]
+                    == pa_core::session_engine::model_resolution_notice::MODEL_RESOLUTION_WARNING_CUSTOM_TYPE)
+            })
+            .count();
+        assert_eq!(rows, expected_rows, "{model_id}");
+    }
+    registration.unregister();
+}
+
+#[test]
+fn unauthenticated_startup_chain_prefers_default_over_first_catalog_entry() {
     let dir = tempfile::TempDir::new().unwrap();
     let agent_dir = dir.path().join("agent");
-    write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
-    std::fs::write(
-        agent_dir.join("settings.json"),
-        json!({"defaultProvider": "anthropic", "defaultModel": "excluded-default"}).to_string(),
-    )
+    let engine = AgentSessionEngine::new(AgentEngineConfig {
+        cwd: dir.path().to_path_buf(),
+        agent_dir,
+        provider: None,
+        model: None,
+        api_key: None,
+        thinking: None,
+        session_dir: None,
+        session_file: None,
+        faux_script: None,
+        supervisor_link: None,
+        telemetry_disabled: Some(true),
+        cron_store: None,
+        queued_steering_probe: None,
+    })
     .unwrap();
-    let engine = restore_test_engine(dir.path(), None, None);
-    *engine.startup_scope.lock().unwrap() = Some(StartupScope {
-        scoped_models: Vec::new(),
-        patterns: vec!["battery/no-such-model".to_string()],
-        is_continuing: false,
-    });
-    let resolved = engine.resolve_registry_model().expect("available fallback");
+    let auth = pa_core::auth::AuthStorage::in_memory_without_env(
+        &pa_core::auth::AuthStorageData::default(),
+        std::sync::Arc::new(pa_core::auth::NoOAuth),
+    );
+    let mut registry = pa_core::models::ModelRegistry::in_memory(auth);
+    assert!(
+        registry.get_available().is_empty(),
+        "hermetic registry has no configured auth"
+    );
+    let resolved = engine
+        .startup_chain_model(&mut registry)
+        .expect("resolved unauthenticated startup model");
     assert_eq!(
         (resolved.provider.as_str(), resolved.id.as_str()),
-        ("battery", "mock-1")
-    );
-    assert!(
-        engine.model_fallback_message().is_none(),
-        "explicitly excluded defaults do not imply an unavailable-model fallback"
+        ("prime-inference", "z-ai/glm-5.3")
     );
 }

@@ -12,6 +12,9 @@ from typing import Any
 from .bash import BashHandle, BashResult, BashSnapshot, bash, persistent_shells, _set_completion_notices_wired
 from .factory import (
     FACTORY_HELP,
+    FactoryEmitError,
+    emit_factory_outputs,
+    factory_inputs,
     graph_factory,
     resume_factory,
     run_factory,
@@ -107,6 +110,8 @@ class RLMChildResult:
 
     `answer_text` is the child's full final answer (the settle-binding
     lane, host-bounded); `answer_preview` is the compact roster preview.
+    `factory_task_busy` reports factory-only background work separately from
+    turn settlement: `None` means the activity was not observed.
     """
 
     rlm_child_id: str
@@ -120,6 +125,40 @@ class RLMChildResult:
     duration_ms: int | None = None
     tool_use_count: int | None = None
     replied_since_task: bool | None = None
+    factory_task_busy: bool | None = None
+
+
+@dataclass(frozen=True)
+class RLMInboxMessage:
+    """One machine-generated notice waiting in the session inbox.
+
+    `inbox_class` is `bash-done`, `factory-progress`, `agent-message`,
+    `child-exited`, `child-failed`, or `heartbeat`; `arrived_at_ms` is
+    the epoch-ms arrival time; `sender` is the command for a bash
+    completion, the run id for a factory milestone, the agent name for
+    an agent message, the child's session name for a child lifecycle
+    notice, or the job id for a heartbeat fire; `meta` carries the
+    notice's metadata (pid/command/exitCode/exitClass, the run's
+    fields, the message id, sender and family relationship, the child's
+    status and ids, or the fired heartbeat's job fields).
+    """
+
+    id: str
+    inbox_class: str
+    arrived_at_ms: int
+    sender: str | None
+    text: str
+    meta: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class RLMInboxCount:
+    """The inbox snapshot `count()` returns: the waiting count, the oldest
+    arrival time, and the per-class breakdown."""
+
+    count: int
+    oldest_arrived_at_ms: int | None
+    classes: dict[str, int]
 
 
 def _spawn_handle_from_payload(payload: Any) -> RLMSpawnHandle:
@@ -186,6 +225,16 @@ async def host_request(request_type: str, payload: dict[str, Any] | None = None)
     return _parse_host_reply(request_type, reply)
 
 
+def host_request_sync(request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``host_request`` for synchronous callers (harness writes): blocks the
+    calling thread until the host replies. Raises RuntimeError when the host
+    reports an error or no host is serving."""
+    from . import repl
+
+    reply = repl.host_request_sync({**(payload or {}), "type": request_type})
+    return _parse_host_reply(request_type, reply)
+
+
 def emit(data: dict[str, Any]) -> None:
     """Ship one display event (dict of MIME type -> JSON payload) to the host."""
     from . import repl
@@ -196,17 +245,20 @@ def emit(data: dict[str, Any]) -> None:
 async def end_turn() -> dict[str, Any]:
     """End the turn: the sanctioned terminal programmatic call.
 
-    The host marks the cell executing when the request arrives (a detached
-    task's call attributes to that cell, not the task), the cell's tool
-    result confirms the turn ended, and no further assistant response is
-    streamed for the run. Other tool calls in the same message still
-    execute first; the turn ends when the batch's end-turn call finishes
-    Ok (one is enough). The turn returns to the user while background work
-    keeps running: the remaining jobs keep running and their completion
-    notices collect the results. Raises where the host does not support
-    the call (a foreign harness): it never silently no-ops.
+    The host marks the calling cell (a task the cell started counts as that
+    cell, also when another cell runs beside it), the cell's tool result
+    confirms the turn ended, and no further assistant response is streamed
+    for the run. A call from a backgrounded cell, or after the calling cell
+    finished, raises: its turn already returned. Other tool calls in the
+    same message still execute first; the turn ends when the batch's
+    end-turn call finishes Ok (one is enough). The turn returns to the user
+    while background work keeps running: the remaining jobs keep running
+    and their completion notices collect the results. Raises where the host
+    does not support the call (a foreign harness): it never silently no-ops.
     """
-    return await host_request("rlm.end_turn", {})
+    from . import repl
+
+    return await host_request("rlm.end_turn", {"cell": repl.current_cell_id()})
 
 
 async def spawn(
@@ -216,6 +268,7 @@ async def spawn(
     model: str | None = None,
     thinking: str | None = None,
     cwd: str | None = None,
+    kind: str | None = None,
 ) -> RLMSpawnHandle:
     """Spawn a recursive Prime Agent child and return once its task is admitted.
 
@@ -225,8 +278,10 @@ async def spawn(
     defaults to the parent level; levels invalid for the resolved model fail the spawn.
     ``cwd`` starts the child in that directory (relative to the session cwd); defaults
     to the session cwd.
+    ``kind`` selects a dedicated child kind; ``"decision"`` spawns the Decision API
+    child (the model comes from the ``decisionModel`` setting).
     """
-    return await _spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd)
+    return await _spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, kind=kind)
 
 
 async def _spawn(
@@ -237,9 +292,13 @@ async def _spawn(
     thinking: str | None = None,
     cwd: str | None = None,
     factory: dict[str, str] | None = None,
+    factory_contract: dict[str, Any] | None = None,
+    kind: str | None = None,
 ) -> RLMSpawnHandle:
     """``spawn`` plus the factory executor's run tag (``{runId, specId,
-    stateId}``), which the host records on the child's ledger spawn edge."""
+    stateId}``), which the host records on the child's ledger spawn edge,
+    and the state's output contract, which the child's ``factory.emit``
+    checks against."""
     if not isinstance(prompt, str):
         raise TypeError(f"prompt must be str, got {type(prompt).__name__}")
     kwargs: dict[str, Any] = {"name": name}
@@ -251,6 +310,10 @@ async def _spawn(
         kwargs["cwd"] = cwd
     if factory is not None:
         kwargs["factory"] = factory
+    if factory_contract is not None:
+        kwargs["factoryContract"] = factory_contract
+    if kind is not None:
+        kwargs["kind"] = kind
     # Wire type stays "rlm.run" so kernels and hosts of different versions stay compatible.
     payload = await host_request("rlm.run", {"prompt": prompt, "kwargs": kwargs})
     return _spawn_handle_from_payload(payload)
@@ -445,6 +508,9 @@ def _child_result_from_payload(payload: Any) -> RLMChildResult:
     replied = payload.get("replied_since_task")
     if replied is not None and not isinstance(replied, bool):
         raise RuntimeError("rlm.collect entry has invalid replied_since_task")
+    factory_task_busy = payload.get("factory_task_busy")
+    if factory_task_busy is not None and not isinstance(factory_task_busy, bool):
+        raise RuntimeError("rlm.collect entry has invalid factory_task_busy")
     return RLMChildResult(
         rlm_child_id=child_id,
         session_name=_optional_str("session_name"),
@@ -457,6 +523,7 @@ def _child_result_from_payload(payload: Any) -> RLMChildResult:
         duration_ms=_optional_int("duration_ms"),
         tool_use_count=_optional_int("tool_use_count"),
         replied_since_task=replied,
+        factory_task_busy=factory_task_busy,
     )
 
 
@@ -527,6 +594,118 @@ async def progress_note(message: str) -> RLMProgressNoteResult:
     if retry_after_ms is not None and (not isinstance(retry_after_ms, int) or isinstance(retry_after_ms, bool)):
         raise RuntimeError("rlm.progress.note returned an invalid retry_after_ms")
     return RLMProgressNoteResult(accepted=accepted, retry_after_ms=retry_after_ms)
+
+
+# Display MIME the host collects into the cell card: one per message a read returned.
+_INBOX_MESSAGE_MIME = "application/vnd.prime-agent.inbox-message+json"
+
+
+def _inbox_message_from_payload(payload: Any) -> RLMInboxMessage:
+    if not isinstance(payload, dict):
+        raise RuntimeError("rlm.inbox.read returned an invalid message entry")
+    message_id = payload.get("id")
+    inbox_class = payload.get("class")
+    arrived_at_ms = payload.get("arrivedAtMs")
+    text = payload.get("text")
+    if not isinstance(message_id, str) or not message_id:
+        raise RuntimeError("rlm.inbox.read entry is missing id")
+    if not isinstance(inbox_class, str) or not inbox_class:
+        raise RuntimeError("rlm.inbox.read entry has invalid class")
+    if not isinstance(arrived_at_ms, int) or isinstance(arrived_at_ms, bool):
+        raise RuntimeError("rlm.inbox.read entry has invalid arrivedAtMs")
+    if not isinstance(text, str):
+        raise RuntimeError("rlm.inbox.read entry has invalid text")
+    sender = payload.get("sender")
+    if sender is not None and not isinstance(sender, str):
+        raise RuntimeError("rlm.inbox.read entry has invalid sender")
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        raise RuntimeError("rlm.inbox.read entry has invalid meta")
+    return RLMInboxMessage(
+        id=message_id,
+        inbox_class=inbox_class,
+        arrived_at_ms=arrived_at_ms,
+        sender=sender,
+        text=text,
+        meta=meta,
+    )
+
+
+async def inbox_read(
+    sender: str | None = None,
+    inbox_class: str | None = None,
+    since_ms: int | None = None,
+    before_ms: int | None = None,
+) -> list[RLMInboxMessage]:
+    """Read and drain the session inbox: the waiting machine-generated
+    notices (bash completions, factory milestones, agent messages,
+    child lifecycle terminals, heartbeat fires) return in arrival order
+    with their arrival time, and the inbox empties. Read messages are gone,
+    so assign the result: ``msgs = await rlm.inbox.read()``.
+
+    Every argument narrows the read (ANDed); no argument drains
+    everything. ``sender`` matches exactly (a command, a run id, an
+    agent name, a child's session name, or a heartbeat job id);
+    ``inbox_class`` matches the message class (``bash-done``,
+    ``factory-progress``, ``agent-message``, ``child-exited``,
+    ``child-failed``, ``heartbeat``); ``since_ms`` is the inclusive
+    arrival lower bound and ``before_ms`` the exclusive upper bound
+    (epoch milliseconds). Only the matching messages leave the inbox.
+
+    Machine notices accumulate in the daemon-owned inbox instead of
+    steering their full rows; a short steering notice announces their
+    arrival, and this call is how the agent reads them.
+    """
+    if sender is not None and (not isinstance(sender, str) or not sender):
+        raise TypeError("sender must be a non-empty str or None")
+    if inbox_class is not None and (not isinstance(inbox_class, str) or not inbox_class):
+        raise TypeError("inbox_class must be a non-empty str or None")
+    if since_ms is not None and (not isinstance(since_ms, int) or isinstance(since_ms, bool)):
+        raise TypeError("since_ms must be an int or None")
+    if before_ms is not None and (not isinstance(before_ms, int) or isinstance(before_ms, bool)):
+        raise TypeError("before_ms must be an int or None")
+    filter_payload: dict[str, Any] = {}
+    if sender is not None:
+        filter_payload["sender"] = sender
+    if inbox_class is not None:
+        filter_payload["class"] = inbox_class
+    if since_ms is not None:
+        filter_payload["sinceMs"] = since_ms
+    if before_ms is not None:
+        filter_payload["beforeMs"] = before_ms
+    payload = await host_request("rlm.inbox.read", filter_payload)
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        raise RuntimeError("rlm.inbox.read returned an invalid messages list")
+    read = [_inbox_message_from_payload(entry) for entry in messages]
+    for entry in messages:
+        emit({_INBOX_MESSAGE_MIME: entry})
+    return read
+
+
+async def inbox_count() -> RLMInboxCount:
+    """Count the session inbox's waiting messages without draining them:
+    the total, the oldest arrival's epoch-ms time, and the per-class
+    breakdown (`bash-done`, `factory-progress`, ...)."""
+    payload = await host_request("rlm.inbox.count")
+    count = payload.get("count")
+    if not isinstance(count, int) or isinstance(count, bool):
+        raise RuntimeError("rlm.inbox.count returned an invalid count")
+    oldest_arrived_at_ms = payload.get("oldestArrivedAtMs")
+    if oldest_arrived_at_ms is not None and (
+        not isinstance(oldest_arrived_at_ms, int) or isinstance(oldest_arrived_at_ms, bool)
+    ):
+        raise RuntimeError("rlm.inbox.count returned an invalid oldestArrivedAtMs")
+    classes = payload.get("classes")
+    if not isinstance(classes, dict) or not all(
+        isinstance(value, int) and not isinstance(value, bool) for value in classes.values()
+    ):
+        raise RuntimeError("rlm.inbox.count returned an invalid classes breakdown")
+    return RLMInboxCount(
+        count=count,
+        oldest_arrived_at_ms=oldest_arrived_at_ms,
+        classes=classes,
+    )
 
 
 async def delete_subagent(target: str | RLMSubagent | RLMSpawnHandle) -> RLMSubagent:
@@ -623,6 +802,32 @@ class _HarnessProxy:
 _harness_state = _HarnessProxy()
 
 
+class _RLMInboxNamespace:
+    """The session inbox of machine-generated notices:
+    ``msgs = await rlm.inbox.read()`` drains and returns the waiting messages
+    (optionally narrowed by sender, inbox_class, and arrival window); read
+    messages are gone, so assign the result; ``await rlm.inbox.count()``
+    counts them without draining.
+    """
+
+    async def read(
+        self,
+        sender: str | None = None,
+        inbox_class: str | None = None,
+        since_ms: int | None = None,
+        before_ms: int | None = None,
+    ) -> list[RLMInboxMessage]:
+        return await inbox_read(
+            sender=sender,
+            inbox_class=inbox_class,
+            since_ms=since_ms,
+            before_ms=before_ms,
+        )
+
+    async def count(self) -> RLMInboxCount:
+        return await inbox_count()
+
+
 class _RLMFactoryNamespace:
     """Run stored state-machine factories: rlm.factory.run/status/stop/resume,
     plus graph/watch for live monitoring.
@@ -662,8 +867,10 @@ class _RLMFactoryNamespace:
     and the API with worked examples): ``rlm.factory.help()``.
     """
 
-    async def run(self, spec_id: str, *, name: str | None = None) -> dict[str, Any]:
-        return await run_factory(spec_id, name=name)
+    async def run(
+        self, spec_id: str, *, name: str | None = None, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return await run_factory(spec_id, name=name, params=params)
 
     async def status(self, run_id: str) -> dict[str, Any]:
         return await status_factory(run_id)
@@ -679,6 +886,16 @@ class _RLMFactoryNamespace:
 
     async def watch(self, run_id: str, timeout: float = 0.0) -> dict[str, Any]:
         return await watch_factory(run_id, timeout)
+
+    async def emit(self, /, **outputs: Any) -> dict[str, Any]:
+        """Hand this factory child's outputs back: ``await
+        rlm.factory.emit(verdict={...})``. A wrong value raises
+        ``FactoryEmitError`` naming the field; fix it and call again."""
+        return await emit_factory_outputs(outputs)
+
+    async def inputs(self) -> dict[str, Any]:
+        """This factory child's bound inputs (and the machine's params) as values."""
+        return await factory_inputs()
 
     def help(self) -> str:
         """Return the embedded factory authoring reference and API guide."""
@@ -790,8 +1007,9 @@ class _RLMNamespace:
         model: str | None = None,
         thinking: str | None = None,
         cwd: str | None = None,
+        kind: str | None = None,
     ) -> RLMSpawnHandle:
-        return await spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd)
+        return await spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, kind=kind)
 
     async def create_session(
         self,
@@ -830,6 +1048,7 @@ class _RLMNamespace:
         return await end_turn()
 
     factory = _RLMFactoryNamespace()
+    inbox = _RLMInboxNamespace()
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         raise TypeError(_NOT_CALLABLE_MESSAGE)
@@ -863,6 +1082,8 @@ __all__ = [
     "McpToolError",
     "NotEnabled",
     "RLMCreateSessionHandle",
+    "RLMInboxCount",
+    "RLMInboxMessage",
     "RLMMessage",
     "RLMModel",
     "RLMProgressNoteResult",
@@ -879,6 +1100,8 @@ __all__ = [
     "get_harness_state",
     "harness",
     "host_request",
+    "inbox_count",
+    "inbox_read",
     "list_subagents",
     "persistent_shells",
     "progress_note",

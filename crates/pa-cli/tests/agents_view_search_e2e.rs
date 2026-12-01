@@ -16,12 +16,15 @@
 //! file paths — and hits render as one flat, relevance-ranked list.
 #![cfg(unix)]
 
+#[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
+mod daemon_socket;
+
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pa_tui::agents_view::{AgentsHeadlessPlan, AgentsStep, AgentsViewOptions, AgentsViewUiMode};
 use pa_tui::interactive::SessionSelection;
@@ -106,14 +109,8 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
         "15000",
     );
     let child = command.spawn().expect("spawn prime-agent --mode daemon");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if socket.exists() {
-            return Supervisor { child, socket };
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("supervisor socket never appeared");
+    daemon_socket::wait_until_listening(&socket, Duration::from_secs(15));
+    Supervisor { child, socket }
 }
 
 /// One saved-session fixture: header, display name, and a user/assistant
@@ -412,5 +409,105 @@ async fn ranked_hits_sort_by_relevance_then_recency() {
         "same-length prefixes tie by title, the longer prefix ranks last:\n{frame}"
     );
     drop(runway_path);
+    drop(supervisor);
+}
+
+/// Ctrl+G switches the search to message text: a transcript-only word matches nothing by title,
+/// then finds the session whose user or assistant text holds it, and Ctrl+G switches back.
+#[tokio::test]
+async fn ctrl_g_searches_message_text() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let agent_dir = dir.path().join("agent");
+    let session_dir = agent_dir.join("sessions");
+    std::fs::create_dir_all(&session_dir).expect("session dir");
+    let supervisor = spawn_supervisor(dir.path());
+
+    let gateway_path = write_fixture(
+        &session_dir,
+        "gateway-01",
+        "gateway worker",
+        &[(
+            "deploy the gateway",
+            "done; bumped the Backoff ceiling to 30s",
+        )],
+    );
+    write_fixture(
+        &session_dir,
+        "migration-01",
+        "migration runner",
+        &[("run the migrations now", "migration 001 applied")],
+    );
+
+    let options = AgentsViewOptions {
+        socket_path: supervisor.socket.clone(),
+        cwd: dir.path().to_path_buf(),
+        session_dir: Some(session_dir.clone()),
+        theme: "prime".to_string(),
+        version: "0.0.0".to_string(),
+        anchor_session_id: None,
+        scope: None,
+        query: None,
+        expanded_ancestors: Vec::new(),
+        selected_row_identity: None,
+        selected_key: None,
+        status_message: None,
+        keybindings: pa_tui::keybindings::KeybindingsManager::new(),
+        show_hardware_cursor: false,
+        incident_notice_state: None,
+        create_config: serde_json::json!({}),
+    };
+    let plan = AgentsHeadlessPlan {
+        steps: vec![
+            AgentsStep::WaitRender {
+                needle: "2 inactive".to_string(),
+                timeout_ms: 10_000,
+            },
+            AgentsStep::Type("backoff".to_string()),
+            AgentsStep::WaitRender {
+                needle: "No sessions match".to_string(),
+                timeout_ms: 5_000,
+            },
+            AgentsStep::Key("ctrl+g".to_string()),
+            AgentsStep::WaitRender {
+                needle: "gateway worker".to_string(),
+                timeout_ms: 10_000,
+            },
+            AgentsStep::Key("ctrl+g".to_string()),
+            AgentsStep::WaitRender {
+                needle: "No sessions match".to_string(),
+                timeout_ms: 5_000,
+            },
+            AgentsStep::Key("ctrl+g".to_string()),
+            AgentsStep::WaitRender {
+                needle: "gateway worker".to_string(),
+                timeout_ms: 10_000,
+            },
+            AgentsStep::Key("enter".to_string()),
+        ],
+        width: 120,
+        height: 36,
+    };
+    let outcome =
+        pa_tui::agents_view::run_agents_view(options, AgentsViewUiMode::Headless(plan), None)
+            .await
+            .expect("agents view run")
+            .outcome;
+    dump_frames("content", &outcome.frames);
+
+    let hit = frame_of(&outcome.frames, "gateway worker");
+    assert!(
+        hit.contains("Ctrl+G search titles"),
+        "the hint offers the way back to title search:\n{hit}"
+    );
+    assert!(
+        !hit.contains("migration runner"),
+        "a session without the word hides:\n{hit}"
+    );
+    assert_eq!(
+        outcome.selection,
+        Some(SessionSelection::Resume(gateway_path)),
+        "Enter opened the message-text match"
+    );
+    assert_eq!(outcome.actions, vec!["content_search", "content_search"]);
     drop(supervisor);
 }

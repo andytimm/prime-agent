@@ -223,6 +223,8 @@ impl AgentView {
             | ChatEntry::InjectedPrompt(_)
             | ChatEntry::RefinementOutcome(_)
             | ChatEntry::CustomPanel(_) => true,
+            // A collapsed run's counter line counts the notices AFTER its head.
+            ChatEntry::InboxNotice(_) => false,
             ChatEntry::Assistant(message) => !message.streaming,
             ChatEntry::Tool(card) => {
                 !matches!(
@@ -260,6 +262,9 @@ impl AgentView {
             | ChatEntry::CompactionSummary { .. } => !first,
             ChatEntry::AgentMessage(_) | ChatEntry::ShellCompletion(_) | ChatEntry::Tool(_) => {
                 self.conversation_leading(index, self.entry_detail(index).tool_output_expanded())
+            }
+            ChatEntry::InboxNotice(_) => {
+                self.conversation_leading(index, self.inbox_run_expanded(index))
             }
             // The bash card's own mount rule (TS `Spacer(1)` unless the
             // chat's last child is an agent message).
@@ -458,7 +463,12 @@ impl AgentView {
             // The entry's visible span feeds the click surface's window
             // map — bounded by the rows on screen.
             if from < rows.len() {
-                self.click.record_window_section(index, from, rows.len());
+                self.click.record_window_section(
+                    index,
+                    start.saturating_sub(offset),
+                    from,
+                    rows.len(),
+                );
             }
         }
         Self::slice_rows(

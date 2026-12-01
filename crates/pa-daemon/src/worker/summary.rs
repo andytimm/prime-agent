@@ -2,10 +2,11 @@
 //! roster push, and the event emission family.
 use super::lifecycle::active_lifecycle;
 use super::{
-    checkpoint_queue_recovery, create_daemon_event_meta, is_injected_prompt_item,
-    is_rlm_child_status_item, json, AgentConnectionState, Arc, DaemonOutbound,
-    DaemonSessionClosedReason, EventPump, Map, Mutex, OutboundFrame, QueueCheckpoint, QueueLanes,
-    QueuedItem, Result, SessionActionSnapshot, SessionCore, SessionEngine, Value, Worker,
+    checkpoint_queue_recovery, create_daemon_event_meta, is_inbox_notice_item,
+    is_injected_prompt_item, is_rlm_child_status_item, json, AgentConnectionState, Arc,
+    DaemonOutbound, DaemonSessionClosedReason, EventPump, Map, Mutex, OutboundFrame,
+    QueueCheckpoint, QueueLanes, QueuedItem, Result, SessionActionSnapshot, SessionCore,
+    SessionEngine, Value, Worker,
 };
 
 use crate::types::SessionSummary;
@@ -122,7 +123,6 @@ impl Worker {
             session_actions: session_snapshot(core),
             compaction_count: store.map_or(0, |store| store.compaction_count() as u32),
             goal: inputs.goal,
-            scoped_models: core.scoped_models.clone(),
             active_tool_names: Vec::new(),
             // TS `createAgentConnectionState` carries `contextUsage:
             // session.getContextUsage()` in every attach snapshot, so
@@ -200,31 +200,7 @@ impl Worker {
 
     /// Sequence and broadcast one `session_event` for the queue projection.
     pub(crate) fn emit_action_update(&self, snapshot: &SessionActionSnapshot) -> Result<()> {
-        let mut core = self.core.lock().unwrap();
-        // TS `_emitQueueUpdate`: an unchanged projection stays silent (an
-        // empty queue before and after a turn is not an update).
-        if core.last_action_snapshot.as_ref() == Some(snapshot) {
-            return Ok(());
-        }
-        core.last_action_snapshot = Some(snapshot.clone());
-        let sequence = core.last_event_sequence + 1;
-        core.last_event_sequence = sequence;
-        let meta = create_daemon_event_meta(
-            &core.active_session_id,
-            sequence,
-            None,
-            Some(&core.generation),
-        );
-        let outbound = DaemonOutbound::SessionEvent {
-            active_session_id: core.active_session_id.clone(),
-            event: json!({ "type": "session_action_update", "actions": snapshot }),
-            meta: Some(meta),
-            rest: Map::default(),
-        };
-        let payload = serde_json::to_vec(&outbound)?;
-        drop(core);
-        self.events.send(OutboundFrame::session_event(payload));
-        Ok(())
+        emit_action_update_raw(&self.core, &self.events, snapshot)
     }
 
     pub(crate) fn emit_session_closed(
@@ -292,6 +268,30 @@ pub(crate) fn broadcast_custom_row_locked(
             json!({ "type": event_type, "message": message }),
         );
     }
+}
+
+/// Persist a goal state change made outside a turn, then announce it
+/// (`goal_update`): durable before the announcement.
+pub(crate) fn persist_and_emit_goal_update(
+    core: &Arc<Mutex<SessionCore>>,
+    events: &Arc<EventPump>,
+    goal: &Value,
+) {
+    let mut core = core.lock().unwrap();
+    if let Some(store) = core.store.as_mut() {
+        let _ = store.persist_entry(
+            "custom",
+            json!({
+                "customType": pa_core::goals::GOAL_STATE_CUSTOM_TYPE,
+                "data": goal,
+            }),
+        );
+    }
+    emit_worker_event_locked(
+        &mut core,
+        events,
+        json!({ "type": "goal_update", "goal": goal }),
+    );
 }
 
 pub(crate) fn emit_worker_event_with(
@@ -615,6 +615,7 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         model: inputs.model,
         model_fallback_message: inputs.model_fallback_message,
         runtime_kind: Some(core.runtime_kind.clone()),
+        decision_child: core.decision_child.then_some(true),
         unfinished_action_count: Some(0),
         anthropic_warning_shown: store
             .map(crate::session_store::SessionFile::anthropic_warning_shown),
@@ -654,6 +655,10 @@ pub(crate) fn session_snapshot(core: &SessionCore) -> SessionActionSnapshot {
     // 2026-09-28), unlike TS's filtered-out projection.
     let injected_prompts =
         |items: &std::collections::VecDeque<QueuedItem>| indices(items, is_injected_prompt_item);
+    // The daemon inbox notices fold by their own typed provenance: the
+    // arrival/reminder rows never render as browsable steering previews.
+    let inbox_notice =
+        |items: &std::collections::VecDeque<QueuedItem>| indices(items, is_inbox_notice_item);
     SessionActionSnapshot {
         queued_count: (core.steering.len() + core.follow_up.len()) as u32,
         steering: lane(&core.steering),
@@ -665,6 +670,10 @@ pub(crate) fn session_snapshot(core: &SessionCore) -> SessionActionSnapshot {
         injected_prompts: crate::types::QueueLaneIndices {
             steering: injected_prompts(&core.steering),
             follow_up: injected_prompts(&core.follow_up),
+        },
+        inbox_notice: crate::types::QueueLaneIndices {
+            steering: inbox_notice(&core.steering),
+            follow_up: inbox_notice(&core.follow_up),
         },
         active: core.active_action.clone(),
     }
@@ -680,4 +689,67 @@ pub(crate) fn compact_action_label(text: &str) -> String {
     }
     let kept: String = compact.chars().take(MAX_CHARS - 3).collect();
     format!("{}...", kept.trim_end())
+}
+
+/// The queue-projection broadcast over raw handles: the pre-construction
+/// read-hook seam (the worker's post-drain refresh) shares this body.
+pub(crate) fn emit_action_update_raw(
+    core: &Arc<std::sync::Mutex<SessionCore>>,
+    events: &Arc<EventPump>,
+    snapshot: &SessionActionSnapshot,
+) -> Result<()> {
+    let mut core_guard = core.lock().unwrap();
+    // TS `_emitQueueUpdate`: an unchanged projection stays silent (an
+    // empty queue before and after a turn is not an update).
+    if core_guard.last_action_snapshot.as_ref() == Some(snapshot) {
+        return Ok(());
+    }
+    // The send stays under the guard: broadcast ORDER must follow the
+    // projection order (a release before the send lets a concurrent
+    // emission overtake this one and suppress the corrective update).
+    let payload = build_action_snapshot_payload_locked(&mut core_guard, snapshot)?;
+    events.send(OutboundFrame::session_event(payload));
+    drop(core_guard);
+    Ok(())
+}
+
+/// The queue projection recomputed and broadcast under ONE lock: the
+/// post-drain hook's refresh can race an admission's own emission, and a
+/// copy snapshotted outside the emission lock could overwrite the newer
+/// strip state.
+pub(crate) fn emit_action_update_fresh(
+    core: &Arc<std::sync::Mutex<SessionCore>>,
+    events: &Arc<EventPump>,
+) -> Result<()> {
+    let mut core_guard = core.lock().unwrap();
+    let snapshot = Worker::snapshot_locked(&core_guard);
+    if core_guard.last_action_snapshot.as_ref() == Some(&snapshot) {
+        return Ok(());
+    }
+    let payload = build_action_snapshot_payload_locked(&mut core_guard, &snapshot)?;
+    events.send(OutboundFrame::session_event(payload));
+    drop(core_guard);
+    Ok(())
+}
+
+fn build_action_snapshot_payload_locked(
+    core: &mut SessionCore,
+    snapshot: &SessionActionSnapshot,
+) -> Result<Vec<u8>> {
+    core.last_action_snapshot = Some(snapshot.clone());
+    let sequence = core.last_event_sequence + 1;
+    core.last_event_sequence = sequence;
+    let meta = create_daemon_event_meta(
+        &core.active_session_id,
+        sequence,
+        None,
+        Some(&core.generation),
+    );
+    let outbound = DaemonOutbound::SessionEvent {
+        active_session_id: core.active_session_id.clone(),
+        event: json!({ "type": "session_action_update", "actions": snapshot }),
+        meta: Some(meta),
+        rest: Map::default(),
+    };
+    Ok(serde_json::to_vec(&outbound)?)
 }

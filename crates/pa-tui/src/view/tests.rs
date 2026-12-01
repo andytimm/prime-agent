@@ -81,8 +81,8 @@ fn injected_terminal_links_are_not_clickable() {
         })),
         ChatEntry::ShellCompletion(Box::new(crate::custom_message::ShellCompletionRow {
             worker_header: None,
-            pid: Some(1),
-            exit_code: Some(0),
+            label: "Background shell command finished".to_string(),
+            failed: false,
             content: format!("[bash-done] {injected}"),
         })),
         ChatEntry::CompactionSummary {
@@ -112,6 +112,40 @@ fn injected_terminal_links_are_not_clickable() {
     assert!(!rows.is_empty() && links.is_empty(), "{links:?}");
 }
 
+#[test]
+fn the_factory_page_fills_the_parent_area() {
+    let mut v = view();
+    v.push_entry(ChatEntry::User {
+        text: "hello transcript".to_string(),
+    });
+    v.overlay = Some(Overlay::Library(crate::factory_view::LibraryView::new(
+        Vec::new(),
+        Vec::new(),
+        20,
+    )));
+    let frame = v.render_frame(80, 24);
+    assert_eq!(frame.len(), 24);
+    let rows: Vec<String> = frame.iter().map(text_of).collect();
+    // The factory page claims the main area right below the top bar: row 1 is the page header,
+    // not transcript content or an empty transcript band.
+    assert!(
+        rows[1].contains("machines"),
+        "row 1 starts the machines page, was: {:?}",
+        rows[1]
+    );
+    // The key hint is pinned at the bottom of the frame (row 23).
+    assert!(
+        rows[23].contains("Esc close"),
+        "row 23 pins the key hint, was: {:?}",
+        rows[23]
+    );
+    // The transcript content is not rendered while the factory page owns the frame.
+    assert!(
+        !rows.iter().any(|r| r.contains("hello transcript")),
+        "transcript is hidden while factory page is open"
+    );
+}
+
 /// The hardware caret never sits over the factory page: the page is an
 /// input-less replacement view, so `frame_cursor` suppresses the stale
 /// editor dock position while it is open (the settings menu's guard
@@ -121,17 +155,17 @@ fn injected_terminal_links_are_not_clickable() {
 fn the_factory_page_suppresses_the_stale_editor_cursor() {
     let mut v = view();
     v.dock_cursor = Some((10, 3));
-    v.factory_view = Some(crate::factory_view::FactoryView::from_reply(
-        &serde_json::json!({ "runs": [] }),
-        12,
-    ));
+    v.overlay = Some(Overlay::Factory {
+        run: crate::factory_view::FactoryView::from_reply(&serde_json::json!({ "runs": [] }), 12),
+        page: None,
+    });
     assert!(
         v.frame_cursor().is_none(),
         "the open factory page is an input-less overlay"
     );
     // ...and the editor's position reports again once the page closes
     // (`frame_cursor` maps the dock row through the window offset).
-    v.factory_view = None;
+    v.overlay = None;
     assert_eq!(v.frame_cursor(), Some((11, 3)));
 }
 
@@ -144,29 +178,32 @@ fn a_paste_never_reaches_the_editor_behind_an_overlay() {
     let editor_text = |view: &AgentView| view.editor.get_lines().join("\n");
     // The /effort picker takes it into its search.
     let mut v = view();
-    v.choice_picker = Some(crate::choice_picker::ChoicePicker::effort(
-        &["high".to_string()],
-        None,
+    v.overlay = Some(Overlay::ChoicePicker(
+        crate::choice_picker::ChoicePicker::effort(&["high".to_string()], None),
     ));
     assert!(v.route_paste("effort"));
     assert_eq!(editor_text(&v), "");
     // The /login provider selector takes it into its search.
     let mut v = view();
-    v.provider_auth = Some(crate::provider_auth::ProviderAuthSelector::new(
-        crate::provider_auth::AuthSelectorKind::Login,
-        Vec::new(),
+    v.overlay = Some(Overlay::ProviderAuth(
+        crate::provider_auth::ProviderAuthSelector::new(
+            crate::provider_auth::AuthSelectorKind::Login,
+            Vec::new(),
+        ),
     ));
     assert!(v.route_paste("login"));
     assert_eq!(editor_text(&v), "");
     // The settings menu takes it into its search.
     let mut v = view();
-    v.settings_menu = Some(crate::settings_menu::SettingsMenu::new(Vec::new()));
+    v.overlay = Some(Overlay::Settings(crate::settings_menu::SettingsMenu::new(
+        Vec::new(),
+    )));
     assert!(v.route_paste("setting"));
     assert_eq!(editor_text(&v), "");
     // The input-less overlays consume it (the reload box stands in for
     // the whole consume set).
     let mut v = view();
-    v.reload_box = Some("reloading".to_string());
+    v.overlay = Some(Overlay::Reload("reloading".to_string()));
     assert!(v.route_paste("never"));
     assert_eq!(editor_text(&v), "");
     // The bare dock: the editor takes it.
@@ -356,7 +393,7 @@ fn filled(mut v: AgentView, turns: usize) -> AgentView {
     v.chrome.version = "0.0.0".to_string();
     v.chrome.cwd = "/w".to_string();
     v.chrome.chat_name = "w".to_string();
-    v.onboarding = None;
+    v.overlay = None;
     for index in 0..turns {
         v.push(TranscriptItem::UserMessage {
             text: format!("user line {index}"),
@@ -1113,8 +1150,8 @@ fn agent_message_row() -> ChatEntry {
 fn shell_completion_row() -> ChatEntry {
     ChatEntry::ShellCompletion(Box::new(crate::custom_message::ShellCompletionRow {
         worker_header: None,
-        pid: Some(1),
-        exit_code: Some(0),
+        label: "Background shell command finished".to_string(),
+        failed: false,
         content: "[bash-done]".to_string(),
     }))
 }

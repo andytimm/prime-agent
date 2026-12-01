@@ -1213,6 +1213,68 @@ async fn switching_a_skill_between_sources_replaces_the_other_install() {
     );
 }
 
+/// A failed uninstall of the distribution shadowing the selected skill
+/// must not stop the kernel from starting, and must not record the selected
+/// skill. Recording it would short-circuit `kernel_ready` on a record whose
+/// import keeps resolving to the surviving shadowing distribution, and
+/// dropping the displaced record would hide the uninstall requirement from
+/// every later sync.
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_shadowing_uninstall_keeps_the_retry_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let uv = fake_uv(
+        dir.path(),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\ncase \"$*\" in *uninstall*) exit 1;; esac\nexit 0\n",
+            dir.path().join("uv.log").display()
+        ),
+    );
+    let venv = dir.path().join("venv");
+    std::fs::create_dir_all(&venv).unwrap();
+    let packaged_path = dir.path().join("payload/skills/goal");
+    let user_path = dir.path().join("home/skills/goal");
+    write_skill_pyproject(&packaged_path, "goal");
+    write_skill_pyproject(&user_path, "user-goal");
+    let packaged_skill = skill("goal", packaged_path.to_str().unwrap(), "packaged-hash");
+    let user_skill = skill("goal", user_path.to_str().unwrap(), "user-hash");
+    // A previous session recorded the packaged goal; this session selects
+    // the user override, whose shadowing distribution must go first.
+    write_bootstrap_version(&venv, "sha256:rt", std::slice::from_ref(&packaged_skill)).unwrap();
+    let result = sync_python_skills(
+        &UvCommand {
+            executable: uv.to_str().unwrap(),
+            project: None,
+        },
+        &venv,
+        dir.path().join("python").as_path(),
+        dir.path().join("prime-agent-runtime").as_path(),
+        "sha256:rt",
+        std::slice::from_ref(&user_skill),
+        &EnsureKernelPythonOptions::default(),
+    )
+    .await;
+    assert!(result.is_ok(), "the kernel still starts: {result:?}");
+    let recorded = read_bootstrap_version(&venv)
+        .expect("version written")
+        .python_skills
+        .expect("skills recorded");
+    assert_eq!(
+        recorded,
+        vec![packaged_skill.clone()],
+        "the displaced record survives so the next sync retries the uninstall"
+    );
+    assert!(
+        !recorded_skills_cover(Some(&recorded), std::slice::from_ref(&user_skill)),
+        "kernel_ready must not short-circuit on the uninstalled skill"
+    );
+    let calls = uv_invocations(dir.path());
+    assert!(
+        calls[0].contains("uninstall"),
+        "the uninstall was attempted: {calls:?}"
+    );
+}
+
 /// uv replaces distributions by project name, so an install can displace a
 /// record with a DIFFERENT import name: a user skill importing `user_goal`
 /// from a distribution named `goal` (the bundled goal's project name) has
@@ -1381,6 +1443,7 @@ async fn unwritable_venv_disables_uncovered_skills_instead_of_failing() {
         &normalize_python_skills(&options.python_skills),
         venv.clone(),
         None,
+        /*account_home*/ None,
     )
     .await;
     set_mode(dir.path(), 0o755);
@@ -1432,6 +1495,7 @@ async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
         &[],
         venv.clone(),
         None,
+        /*account_home*/ None,
     )
     .await
     .expect_err("an unusable venv in a read-only dir is a setup error");
@@ -1451,5 +1515,28 @@ async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
     assert!(
         !message.contains("candidate-"),
         "no raw lock-candidate path: {message}"
+    );
+}
+
+/// The persisted sha256 witnesses keep their lowercase-hex format. The expected digests were
+/// computed independently with Python's hashlib.
+#[test]
+fn sha256_witnesses_are_lowercase_hex() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("pyproject.toml");
+    std::fs::write(&file, "[project]\nname = 'prime-agent-runtime'\n").unwrap();
+    std::fs::create_dir_all(temp.path().join("src").join("rlm")).unwrap();
+    assert_eq!(
+        hash_runtime_source(temp.path()).unwrap(),
+        "sha256:eceff75b2c14143a336e6e86e5bf5b0a3a2ae360055a28312533eedf44cad128"
+    );
+    std::fs::write(&file, "abc").unwrap();
+    assert_eq!(
+        file_content_hash(&file),
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        runtime_probe_key("py", "rt", "3.11.9", "inst"),
+        "py\u{0}rt\u{0}inst\u{0}sha256:8f5d262b3bf12072437206a54a16f89e7ffac61876b9b22b78c71d2966887916"
     );
 }

@@ -67,15 +67,15 @@ impl Worker {
         )
     }
 
-    /// `agent_messages_pause`: set the flag, drop every queued agent-message item, answer the
-    /// safety status.
+    /// `agent_messages_pause`: set the flag, drop every queued direct-route agent-message
+    /// item (inbox records stay: they already hold success receipts), answer the safety
+    /// status.
     pub(crate) fn handle_agent_messages_pause(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("agent_messages_pause") {
             return response;
         }
         self.agent_messages.set_paused(true);
-        let cleared = self.clear_queued_agent_messages();
-        let _ = cleared;
+        self.clear_queued_agent_messages(false);
         response_success(
             None,
             "agent_messages_pause",
@@ -96,13 +96,13 @@ impl Worker {
         )
     }
 
-    /// `agent_messages_clear`: drop queued agent-message items, answer the TS shape (removed
-    /// prompts per lane).
+    /// `agent_messages_clear`: drop queued agent-message items and every waiting inbox agent
+    /// message, answer the TS shape (removed prompts per lane).
     pub(crate) fn handle_agent_messages_clear(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("agent_messages_clear") {
             return response;
         }
-        let cleared = self.clear_queued_agent_messages();
+        let cleared = self.clear_queued_agent_messages(true);
         response_success(None, "agent_messages_clear", Some(cleared))
     }
 
@@ -122,8 +122,9 @@ impl Worker {
     }
 
     /// Remove the queued agent-message items from both lanes (never
-    /// client-queued prompts), in the `{ steering, followUp }` shape.
-    fn clear_queued_agent_messages(&self) -> Value {
+    /// client-queued prompts) and, when asked, the inbox's waiting agent
+    /// messages, in the `{ steering, followUp }` shape.
+    fn clear_queued_agent_messages(&self, withdraw_inbox: bool) -> Value {
         let mut core = self.core.lock().unwrap();
         let mut steering = Vec::new();
         let mut follow_up = Vec::new();
@@ -143,14 +144,69 @@ impl Worker {
             }
         }
         core.follow_up = retained_follow_up;
+        // The inbox-routed deliveries: every waiting agent message leaves
+        // the store (a clear that reports the messages gone must take them
+        // out of `rlm.inbox.read()`), announced or not, and the wake rows
+        // that referred to them refresh over what is left (an emptied
+        // inbox leaves no stale notice or reminder). The withdraw and the
+        // refresh run under the same core lock as the admission, so a
+        // delivery that raced the clear either lands before it (and
+        // leaves) or waits for it (and stays). A pause blocks new
+        // deliveries only: accepted inbox records keep their success
+        // receipts.
+        let mut withdrawn_texts = Vec::new();
+        let mut wake_on_follow_up = false;
+        let inbox = self
+            .agent_engine
+            .as_ref()
+            .and_then(|engine| engine.inbox())
+            .filter(|_| withdraw_inbox);
+        if let Some(inbox) = inbox {
+            // The batch rides ONE wake row (it never splits), so the
+            // row's lane before the refresh is the withdrawn prompts'
+            // lane in the reply; no row means older unread records only,
+            // and they follow the delivery default (steering).
+            wake_on_follow_up = core.follow_up.iter().any(|item| {
+                item.queue_key.as_deref() == Some(crate::worker::INBOX_ARRIVAL_QUEUE_KEY)
+            });
+            let ids = inbox
+                .waiting_messages()
+                .into_iter()
+                .filter(|message| {
+                    message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE
+                })
+                .map(|message| message.id)
+                .collect();
+            let withdrawn = inbox.withdraw_ids(&ids);
+            if !withdrawn.is_empty() {
+                withdrawn_texts = withdrawn.into_iter().map(|message| message.text).collect();
+                crate::worker::refresh_inbox_wake_rows_locked(
+                    &mut core,
+                    &self.inbox_arrivals,
+                    &inbox,
+                );
+            }
+        }
+        // The withdrawn prompts report like the direct route's marker
+        // rows: the reply says what the clear took, never an empty set
+        // over records it removed (the report-only defect this pins
+        // shut). A follow-up delivery coalesced under a steering wake
+        // row reports under steering (one row, one lane).
+        if wake_on_follow_up {
+            follow_up.extend(withdrawn_texts);
+        } else {
+            steering.extend(withdrawn_texts);
+        }
         crate::worker::clear_withdrawn_progress_note(&core, self.engine.as_ref());
-        let snapshot = Self::snapshot_locked(&core);
         drop(core);
         // The sweep may have settled the session: the verdict follows the remaining lanes.
         self.checkpoint_queue(crate::worker::QueueCheckpoint::Settle {
             operation: "queue_mutated",
         });
-        let _ = self.emit_action_update(&snapshot);
+        // The projection recomputes under the emission lock, so a
+        // concurrent read hook's newer strip is never overwritten by a
+        // stale copy.
+        let _ = crate::worker::emit_action_update_fresh(&self.core, &self.events);
         json!({ "steering": steering, "followUp": follow_up })
     }
 }

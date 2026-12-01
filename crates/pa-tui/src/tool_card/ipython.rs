@@ -18,7 +18,7 @@ use super::ipython_details::{
 };
 use super::layout::RowOutput;
 use super::{highlight, ToolCallCard};
-use crate::chat::Detail;
+use crate::chat::{ChatEntry, Detail};
 use crate::code_preview::{
     parse_ipython_bash_cell, preview_bash_command, preview_ipython_code, python_statement_lines,
     CodePreviewLanguage,
@@ -112,14 +112,20 @@ fn cell_code(card: &ToolCallCard) -> &str {
 
 /// Render the ipython cell card: the fixed summary line, the edit
 /// summaries, then the expanded code and output rows when the card's
-/// `detail` is `all`. Edit diff rows and the sent agent messages' bodies
-/// follow the conversation `level`, never a card's own click toggle.
+/// `detail` is `all`. Edit diff rows show when `edit_diffs` is set (the
+/// conversation level's, or a click on the card's diff summary); the sent
+/// agent messages' bodies follow the conversation `level`.
 #[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub fn render(
     card: &ToolCallCard,
     frame: usize,
     detail: Detail,
     level: Detail,
+    edit_diffs: bool,
     theme: &Theme,
     width: usize,
     show_images: bool,
@@ -130,6 +136,7 @@ pub fn render(
         frame,
         detail,
         level,
+        edit_diffs,
         theme,
         width,
         show_images,
@@ -138,11 +145,16 @@ pub fn render(
     lines.into_lines()
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub(super) fn count(
     card: &ToolCallCard,
     frame: usize,
     detail: Detail,
     level: Detail,
+    edit_diffs: bool,
     theme: &Theme,
     width: usize,
     show_images: bool,
@@ -153,6 +165,7 @@ pub(super) fn count(
         frame,
         detail,
         level,
+        edit_diffs,
         theme,
         width,
         show_images,
@@ -161,19 +174,49 @@ pub(super) fn count(
     lines.len()
 }
 
-// One more than clippy's limit: the paint/count sink rides beside the
-// render inputs so both traversals share this single layout.
+/// The card's rows that hold its edit summaries and diff rows (the click
+/// target that toggles the diff rows); empty when the cell edited nothing.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
+pub(crate) fn edit_diff_rows(
+    card: &ToolCallCard,
+    frame: usize,
+    detail: Detail,
+    level: Detail,
+    edit_diffs: bool,
+    theme: &Theme,
+    width: usize,
+    show_images: bool,
+) -> std::ops::Range<usize> {
+    layout(
+        card,
+        frame,
+        detail,
+        level,
+        edit_diffs,
+        theme,
+        width,
+        show_images,
+        &mut RowOutput::count(),
+    )
+}
+
+// The paint/count sink rides beside the render inputs so all traversals
+// share this single layout, which returns the edit-diff rows' range.
 #[allow(clippy::too_many_arguments)]
 fn layout(
     card: &ToolCallCard,
     frame: usize,
     detail: Detail,
     level: Detail,
+    edit_diffs: bool,
     theme: &Theme,
     width: usize,
     show_images: bool,
     lines: &mut RowOutput,
-) {
+) -> std::ops::Range<usize> {
     let code = cell_code(card).trim_end();
     let details = card.result.as_ref().map_or_else(
         || IpythonDetails::parse(&Value::Null),
@@ -201,23 +244,20 @@ fn layout(
     // bodies follow the conversation level, not a click on the card.
     let expanded = detail.tool_output_expanded();
     let has_code = expanded && render_code(lines, code, theme, width);
-    render_diffs(
-        lines,
-        &details.diffs,
-        has_code,
-        level.edit_diffs_expanded(),
-        theme,
-        width,
-    );
+    let diffs_start = lines.len();
+    render_diffs(lines, &details.diffs, has_code, edit_diffs, theme, width);
+    let diff_rows = diffs_start..lines.len();
     render_sent_agent_messages(lines, &details, level.tool_output_expanded(), theme, width);
+    render_inbox_messages(lines, &details, level, theme, width);
     render_transcript_reads(lines, &details, expanded, theme, width);
     if !expanded {
-        return;
+        return diff_rows;
     }
     render_output(card, &details, lines, has_code, show_images, theme, width);
     // Image blocks render below the card when shown (TS adds these rows
     // for every tool shell).
     lines.images(card.result.as_ref(), show_images, theme);
+    diff_rows
 }
 
 /// The fixed marker + summary line (TS `collapsedLine`).
@@ -594,6 +634,41 @@ fn render_sent_agent_messages(
                     lines.push(|| row);
                 }
             }
+        }
+    }
+}
+
+/// The messages the cell's `rlm.inbox.read` calls returned, each through the
+/// transcript row renderer of the notice it replaced; like the sent
+/// messages, their bodies follow the conversation level.
+fn render_inbox_messages(
+    lines: &mut RowOutput,
+    details: &IpythonDetails,
+    level: Detail,
+    theme: &Theme,
+    width: usize,
+) {
+    use crate::custom_message::{geometry, injected_prompt, render};
+    let leading = level.tool_output_expanded();
+    for entry in &details.inbox_messages {
+        match entry {
+            ChatEntry::AgentMessage(row) => lines.rows(
+                || geometry::agent_message_row_count(row, level, theme, width, leading),
+                || render::render_agent_message(row, level, theme, width, leading),
+            ),
+            ChatEntry::ShellCompletion(row) => lines.rows(
+                || geometry::shell_completion_row_count(row, level, width, leading),
+                || render::render_shell_completion(row, level, theme, width, leading),
+            ),
+            ChatEntry::InjectedPrompt(row) => lines.rows(
+                || injected_prompt::count_injected_prompt(row, level, theme, width, leading),
+                || injected_prompt::render_injected_prompt(row, level, theme, width, leading),
+            ),
+            ChatEntry::CustomPanel(row) => lines.rows(
+                || geometry::custom_panel_row_count(row, theme, width),
+                || render::render_custom_panel(row, theme, width),
+            ),
+            _ => {}
         }
     }
 }

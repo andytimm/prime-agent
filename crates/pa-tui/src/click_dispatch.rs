@@ -52,6 +52,11 @@ impl SessionUi {
                 view.toggle_card_expansion(entry);
                 self.dirty = true;
             }
+            ClickAction::ToggleEditDiffs(entry) => {
+                self.track_click("transcript");
+                view.toggle_edit_diffs(entry);
+                self.dirty = true;
+            }
             ClickAction::PlaceCaret {
                 row,
                 col,
@@ -62,22 +67,26 @@ impl SessionUi {
                 self.dirty = true;
             }
             ClickAction::SelectModelRow(position) => {
-                if let Some(picker) = view.model_picker.as_mut() {
+                if let Some(crate::view::Overlay::ModelPicker(picker)) = view.overlay.as_mut() {
                     self.track_click("picker");
                     picker.select_filtered(position);
                     self.dirty = true;
                 }
             }
             ClickAction::SelectChoiceRow(position) => {
-                if let Some(picker) = view.choice_picker.as_mut() {
+                if let Some(crate::view::Overlay::ChoicePicker(picker)) = view.overlay.as_mut() {
                     self.track_click("picker");
                     picker.select_position(position);
                     self.dirty = true;
                 }
             }
+            // An open panel keeps the frame: replacing it from the dock would skip its own close
+            // (a login flow's cancel, a parked model sign-in).
             ClickAction::OpenDockGroup(group) => {
-                self.track_click("dock");
-                self.open_dock_group_from_click(group, view);
+                if view.overlay.is_none() {
+                    self.track_click("dock");
+                    self.open_dock_group_from_click(group, view);
+                }
             }
             ClickAction::OpenAgentsView => {
                 // The click keeps the LEFT ARROW's contract — the pane

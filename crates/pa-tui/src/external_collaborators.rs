@@ -57,7 +57,7 @@ pub(crate) fn read_dock_counts(root: &Path, owner: &str, now: f64) -> DockCounts
         return counts;
     };
     // Unlike the Agents preview, every valid snapshot contributes to the dock.
-    for row in entries.filter_map(|entry| read_entry(entry.ok()?, owner)) {
+    for row in entries.filter_map(|entry| read_entry(&entry.ok()?, owner)) {
         match row.status.as_str() {
             "starting" | "running" if now - row.updated_at <= 45.0 => counts.running += 1,
             "idle" | "blocked" | "quota_blocked" => counts.idle += 1,
@@ -78,14 +78,13 @@ fn clean(text: &str, limit: usize, multiline: bool) -> String {
 fn clean_chars(text: &str, multiline: bool) -> impl Iterator<Item = char> + '_ {
     text.chars().filter_map(move |ch| match ch {
         '\n' if multiline => Some(ch),
-        '\n' | '\t' => Some(' '),
+        '\n' | '\t' | '\u{2028}' | '\u{2029}' => Some(' '),
         // Terminal controls, bidi format controls, and non-ASCII line separators.
         '\u{061c}'
         | '\u{200e}'
         | '\u{200f}'
         | '\u{202a}'..='\u{202e}'
         | '\u{2066}'..='\u{2069}' => None,
-        '\u{2028}' | '\u{2029}' => Some(' '),
         ch if ch.is_control() => None,
         ch => Some(ch),
     })
@@ -147,7 +146,7 @@ fn owner_entries(root: &Path, owner: &str) -> Option<fs::ReadDir> {
     fs::read_dir(dir).ok()
 }
 
-fn read_entry(entry: fs::DirEntry, owner: &str) -> Option<Snapshot> {
+fn read_entry(entry: &fs::DirEntry, owner: &str) -> Option<Snapshot> {
     let path = entry.path();
     if path.extension()?.to_str()? != "json" {
         return None;
@@ -174,7 +173,7 @@ pub(crate) fn read_snapshots(root: &Path, owners: Vec<String>) -> Snapshots {
         };
         let mut jobs: Vec<_> = entries
             .take(MAX_DIR_ENTRIES)
-            .filter_map(|entry| read_entry(entry.ok()?, &owner))
+            .filter_map(|entry| read_entry(&entry.ok()?, &owner))
             .collect();
         jobs.sort_by(|a, b| {
             b.updated_at
@@ -204,7 +203,7 @@ mod tests {
         messages: Value,
     ) -> String {
         let id = format!("00000000-0000-4000-8000-{id:012x}");
-        let snapshot = json!({
+        let mut snapshot = json!({
             "version": 1,
             "id": id,
             "owner_session_id": OWNER,
@@ -212,8 +211,8 @@ mod tests {
             "provider": "claude-code",
             "status": status,
             "updated_at": updated_at,
-            "messages": messages,
         });
+        snapshot["messages"] = messages;
         fs::write(dir.join(format!("{id}.json")), snapshot.to_string()).unwrap();
         id
     }

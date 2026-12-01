@@ -1,9 +1,13 @@
 //! Parsing of ipython execution `details` for the cell card: the
 //! details record, the background-shell handle repr, literal shell
-//! launches, the transcript reads, and the edit-confirmation and
-//! agent-message-receipt suppressions.
+//! launches, the transcript reads, the inbox messages, and the
+//! edit-confirmation and agent-message-receipt suppressions.
 
-use serde_json::Value;
+use pa_types::inbox_notice::{custom_type_for_inbox_class, INBOX_CLASS_AGENT_MESSAGE};
+use serde_json::{json, Value};
+
+use crate::chat::ChatEntry;
+use crate::custom_message::custom_message_entries;
 
 /// Parsed `details` of one ipython execution result.
 pub(crate) struct IpythonDetails {
@@ -19,6 +23,9 @@ pub(crate) struct IpythonDetails {
     pub(crate) sent_agent_messages: Vec<Value>,
     pub(crate) bash_commands: Option<BashCommands>,
     pub(crate) transcript_reads: Vec<TranscriptRead>,
+    /// The messages the cell's `rlm.inbox.read` calls returned, decoded as
+    /// the transcript rows they replaced.
+    pub(crate) inbox_messages: Vec<ChatEntry>,
 }
 
 pub(crate) struct IpythonError {
@@ -157,6 +164,7 @@ impl IpythonDetails {
             sent_agent_messages: Vec::new(),
             bash_commands: None,
             transcript_reads: Vec::new(),
+            inbox_messages: Vec::new(),
         };
         let Some(record) = details.as_object() else {
             return empty;
@@ -207,8 +215,39 @@ impl IpythonDetails {
                 .and_then(Value::as_array)
                 .map(|reads| reads.iter().filter_map(TranscriptRead::parse).collect())
                 .unwrap_or_default(),
+            inbox_messages: record
+                .get("inboxMessages")
+                .and_then(Value::as_array)
+                .map(|messages| messages.iter().flat_map(inbox_message_entries).collect())
+                .unwrap_or_default(),
         }
     }
+}
+
+/// One `rlm.inbox.read` message as the custom row it replaced in the
+/// transcript, decoded by the transcript's own dispatch. A class the
+/// shared class table does not know renders the generic panel under its
+/// class name.
+fn inbox_message_entries(message: &Value) -> Vec<ChatEntry> {
+    let class = message.get("class").and_then(Value::as_str).unwrap_or("");
+    let text = message.get("text").and_then(Value::as_str).unwrap_or("");
+    let mut details = message
+        .get("meta")
+        .filter(|meta| meta.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
+    // The agent-message row carries its body in the details.
+    if class == INBOX_CLASS_AGENT_MESSAGE {
+        details["message"] = json!(text);
+    }
+    let custom_type = custom_type_for_inbox_class(class).unwrap_or(class);
+    custom_message_entries(&json!({
+        "role": "custom",
+        "customType": custom_type,
+        "content": text,
+        "details": details,
+        "display": true,
+    }))
 }
 
 /// `formatDuration`: whole `ms` below a second, tenths above.
@@ -396,6 +435,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_inbox_class_reads_back_as_a_dedicated_row() {
+        // A class the table routes must never fall through to the
+        // always-expanded generic panel inside the reading cell's card.
+        for (class, _) in pa_types::inbox_notice::INBOX_CLASS_CUSTOM_TYPES {
+            let entries = inbox_message_entries(&json!({
+                "id": "inbox-1", "class": class, "arrivedAtMs": 1, "text": "body",
+                "meta": { "id": "agentmsg_1" },
+            }));
+            assert!(
+                !entries.is_empty()
+                    && !entries
+                        .iter()
+                        .any(|entry| matches!(entry, ChatEntry::CustomPanel(_))),
+                "{class}: {entries:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_sent_agent_message_shapes() {
         let delivered = parse_sent_agent_message(&serde_json::json!({
             "id": "agentmsg_1",
@@ -438,5 +496,18 @@ mod tests {
             "deliveryStatus": "delivered",
         }))
         .is_none());
+    }
+
+    /// The cell can emit any inbox-message display: a non-object `meta`
+    /// decodes like a missing one instead of panicking the card.
+    #[test]
+    fn inbox_message_with_non_object_meta_decodes_like_a_missing_one() {
+        let without_meta = serde_json::json!({ "class": "agent-message", "text": "Done." });
+        let mut string_meta = without_meta.clone();
+        string_meta["meta"] = serde_json::json!("oops");
+        assert_eq!(
+            inbox_message_entries(&string_meta),
+            inbox_message_entries(&without_meta)
+        );
     }
 }
