@@ -1,0 +1,1 @@
+- Fixed macOS daemon disconnects reporting an invalid-argument socket error instead of the daemon’s close reason.
