@@ -77,8 +77,8 @@ impl Config {
 /// async: an empty session can exist in memory before it exists on disk.
 pub(crate) struct Watch {
     config: &'static Config,
-    target: Option<PathBuf>,
-    ready: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    target: Option<(PathBuf, PathBuf)>,
+    ready: Option<Pin<Box<dyn Future<Output = bool> + Send>>>,
     registered: bool,
 }
 
@@ -93,21 +93,31 @@ impl Watch {
         })
     }
 
-    pub(crate) fn track(&mut self, path: Option<&str>) {
-        let target = path.map(Path::new).filter(|path| path.is_absolute());
-        if target == self.target.as_deref() {
+    pub(crate) fn track(&mut self, file: Option<&str>, cwd: Option<&str>) {
+        let target = file
+            .zip(cwd)
+            .map(|(file, cwd)| (Path::new(file), Path::new(cwd)))
+            .filter(|(file, cwd)| file.is_absolute() && cwd.is_absolute());
+        if target
+            == self
+                .target
+                .as_ref()
+                .map(|(file, cwd)| (file.as_path(), cwd.as_path()))
+        {
             return;
         }
         self.clear();
-        self.target = target.map(Path::to_path_buf);
-        self.ready = self.target.clone().map(|file| {
-            let ready: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+        self.target = target.map(|(file, cwd)| (file.to_path_buf(), cwd.to_path_buf()));
+        self.ready = self.target.clone().map(|(file, cwd)| {
+            let ready: Pin<Box<dyn Future<Output = bool> + Send>> = Box::pin(async move {
                 loop {
                     if tokio::fs::metadata(&file)
                         .await
                         .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
                     {
-                        return;
+                        return tokio::fs::metadata(&cwd)
+                            .await
+                            .is_ok_and(|meta| meta.is_dir());
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
@@ -120,9 +130,12 @@ impl Watch {
         let Some(ready) = &mut self.ready else {
             return std::future::pending().await;
         };
-        ready.await;
+        let usable = ready.await;
         self.ready = None;
-        self.registered = self.config.emit(self.target.as_deref());
+        self.registered = usable
+            && self
+                .config
+                .emit(self.target.as_ref().map(|(file, _)| file.as_path()));
         self.registered
     }
 
@@ -165,7 +178,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("old.jsonl");
         let new = dir.path().join("new.jsonl");
-        watch.track(old.to_str());
+        let cwd = dir.path().to_str();
+        watch.track(old.to_str(), cwd);
         // An empty file is not a resumable snapshot.
         std::fs::File::create(&old).unwrap();
         std::future::poll_fn(|cx| {
@@ -176,14 +190,27 @@ mod tests {
 
         // The first chat persists, but the view switches before it can report.
         std::fs::write(&old, "saved old chat").unwrap();
-        watch.track(new.to_str());
+        watch.track(new.to_str(), cwd);
         std::fs::write(&new, "saved new chat").unwrap();
-        tokio::time::timeout(Duration::from_secs(2), watch.ready.as_mut().unwrap())
-            .await
-            .unwrap();
-        assert_eq!(watch.target.as_deref(), Some(new.as_path()));
-        watch.track(None);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), watch.ready.as_mut().unwrap())
+                .await
+                .unwrap()
+        );
+        assert_eq!(watch.target.as_ref().unwrap().0, new);
+
+        // A worker whose saved cwd differs no longer offers a restore target.
+        watch.track(new.to_str(), None);
         assert!(watch.ready.is_none());
+
+        // Even a matching cwd can be gone by the time the snapshot is saved.
+        let missing = dir.path().join("missing");
+        watch.track(new.to_str(), missing.to_str());
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), watch.ready.as_mut().unwrap())
+                .await
+                .unwrap()
+        );
     }
 
     #[test]

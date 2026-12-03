@@ -872,7 +872,10 @@ async fn run_interactive_surface(
 
     'run: while running {
         if let Some(resume) = &mut program_resume {
-            resume.track(session.session_file.as_deref());
+            resume.track(
+                session.session_file.as_deref(),
+                session.resume_cwd.as_deref(),
+            );
         }
         if !session.dirty {
             session.spawn_transcript_page(&mut view);

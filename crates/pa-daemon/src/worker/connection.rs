@@ -876,6 +876,13 @@ impl Worker {
             crate::snapshot_stream::elide_snapshot_image_payloads(&mut messages);
         }
         let state = Self::connection_state_locked(&core, connection_inputs);
+        // Plain --resume uses the saved header, not an explicit cwd override
+        // on this live worker.
+        let resume_cwd = core
+            .store
+            .as_ref()
+            .filter(|store| store.header.cwd == core.cwd)
+            .map(|store| store.header.cwd.clone());
         let last_event_sequence = core.last_event_sequence;
         let generation = core.generation.clone();
         let active_session_id = core.active_session_id.clone();
@@ -898,6 +905,9 @@ impl Worker {
             "children": [],
         });
         snapshot["messages"] = Value::Array(messages);
+        if let Some(cwd) = resume_cwd {
+            snapshot["resumeCwd"] = json!(cwd);
+        }
         if let Some(entry_id) = history_before_entry_id {
             snapshot["historyBeforeEntryId"] = json!(entry_id);
             if let Some(last_user_prompt_ms) = last_user_prompt_ms {

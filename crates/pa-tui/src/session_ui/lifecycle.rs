@@ -166,6 +166,7 @@ impl SessionUi {
             subagent_counts: crate::subagents::SubagentCounts::default(),
             external_subagent_counts: crate::external_collaborators::DockCounts::default(),
             session_file: None,
+            resume_cwd: None,
             pending_selection: None,
             pending_selection_rlm_depth: None,
             pending_selection_origin: None,
@@ -456,6 +457,11 @@ impl SessionUi {
             .and_then(|state| state.get("sessionFile"))
             .and_then(Value::as_str)
             .filter(|file| !file.is_empty())
+            .map(str::to_string);
+        self.resume_cwd = attach
+            .snapshot
+            .get("resumeCwd")
+            .and_then(Value::as_str)
             .map(str::to_string);
         // The subagent summary follows the fresh session's family; the focus
         // returns to the editor.

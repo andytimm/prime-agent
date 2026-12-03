@@ -35,7 +35,12 @@ fn main() {
 fn resume_launch_is_supported(args: &[String]) -> bool {
     let plain = |arg: &String| !arg.starts_with('-');
     match args {
-        [flag] if matches!(flag.as_str(), "--resume" | "-r" | "--continue" | "-c") => true,
+        [flag]
+            if matches!(flag.as_str(), "--resume" | "-r" | "--continue" | "-c")
+                || flag.starts_with("--resume=") =>
+        {
+            true
+        }
         [flag, value] if matches!(flag.as_str(), "--resume" | "-r" | "--fork") => plain(value),
         _ => args.iter().all(plain),
     }
@@ -62,6 +67,9 @@ mod tests {
             (&["say hello"][..], true),
             (&["--fork", "my-chat"][..], true),
             (&["--resume", "/state/my-chat.jsonl"][..], true),
+            (&["--resume=/state/my-chat.jsonl"][..], true),
+            (&["--resume="][..], true),
+            (&["--resume=my-chat", "--no-session"][..], false),
             (&["--resume", "--no-session"][..], false),
             (&["--cwd", "/another/project"][..], false),
             (&["--tools", "read"][..], false),

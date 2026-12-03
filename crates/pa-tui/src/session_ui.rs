@@ -366,6 +366,7 @@ pub(crate) struct SessionUi {
     /// This session's persisted file path (family identity of the
     /// subagent linkage; `None` for unpersisted sessions).
     pub(crate) session_file: Option<String>,
+    pub(crate) resume_cwd: Option<String>,
     pub(crate) pending_selection: Option<SessionSelection>,
     pub(crate) pending_selection_rlm_depth: Option<u32>,
     pub(crate) pending_selection_origin: Option<crate::interactive::SelectionOrigin>,

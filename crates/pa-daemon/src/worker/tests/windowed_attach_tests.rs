@@ -154,6 +154,22 @@ const TUI_CAPABILITIES: &[&str] = &[
 ];
 
 #[tokio::test]
+async fn attach_offers_resume_cwd_only_when_it_matches_the_saved_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved.jsonl");
+    std::fs::write(&path, header_line("saved")).unwrap();
+    let worker = worker_over(dir.path(), &path).await;
+
+    // The worker opened the saved chat with an explicit cwd override.
+    let data = attach(&worker, TUI_CAPABILITIES).await;
+    assert!(data["snapshot"].get("resumeCwd").is_none());
+
+    worker.rebind_worker_cwd("/tmp");
+    let data = attach(&worker, TUI_CAPABILITIES).await;
+    assert_eq!(data["snapshot"]["resumeCwd"], "/tmp");
+}
+
+#[tokio::test]
 async fn a_windowed_attach_serves_a_tool_result_safe_tail() {
     let dir = session_dir();
     let path = dir.join("windowed-tail.jsonl");
