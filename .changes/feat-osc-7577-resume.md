@@ -1,0 +1,1 @@
+- Report saved interactive chats via OSC 7577 so a terminal configured to trust Prime Agent can reopen the exact chat after a terminal restart.

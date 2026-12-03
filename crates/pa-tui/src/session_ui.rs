@@ -365,7 +365,7 @@ pub(crate) struct SessionUi {
     external_subagent_counts: crate::external_collaborators::DockCounts,
     /// This session's persisted file path (family identity of the
     /// subagent linkage; `None` for unpersisted sessions).
-    session_file: Option<String>,
+    pub(crate) session_file: Option<String>,
     pub(crate) pending_selection: Option<SessionSelection>,
     pub(crate) pending_selection_rlm_depth: Option<u32>,
     pub(crate) pending_selection_origin: Option<crate::interactive::SelectionOrigin>,

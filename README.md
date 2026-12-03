@@ -134,3 +134,18 @@ If you use this codebase in your research, please cite Prime Agent:
 ```
 
 Available at [https://arxiv.org/abs/2608.23552](https://arxiv.org/abs/2608.23552).
+
+### Terminal session restore
+
+In a terminal that supplies an OSC 7577 token, the interactive client reports the exact saved chat as an absolute Prime Agent executable path followed by `--resume` and its saved session file. It does not replay the launch prompt. The report follows the chat when you switch sessions and clears when you leave deliberately. Launches with custom flags or state-directory overrides are not reported, apart from standard session selectors.
+
+Rex requires a [resume trust rule](https://www.superlogical.com/rex/docs/customize/resume-rules) that matches the reported executable. For a locally built fork on macOS, adapt the executable path and scope the session-file match to your Prime Agent state directory:
+
+```lua
+rex.set("resume.trust.prime_agent", {
+  command = { "/absolute/path/to/prime-agent", "--resume",
+              rex.match.under("~/.prime/agent/sessions") },
+})
+```
+
+Use the resolved executable path rather than an alias or symlink. You can inspect the reported path and Rex's trust decision with `rex block call -b "$REX_BLOCK" program_resume_records` in a Rex terminal for that pane, or call it from another pane using the Prime pane's block ID.

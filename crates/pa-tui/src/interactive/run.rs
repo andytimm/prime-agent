@@ -864,8 +864,16 @@ async fn run_interactive_surface(
     // The session's event stream; `None` once it closed, until a reattach installs the fresh one
     // (a closed receiver resolves instantly and forever, which would hot-spin the select).
     let mut events = Some(events);
+    let mut program_resume = if renderer.is_terminal() {
+        crate::program_resume::Watch::new()
+    } else {
+        None
+    };
 
     'run: while running {
+        if let Some(resume) = &mut program_resume {
+            resume.track(session.session_file.as_deref());
+        }
         if !session.dirty {
             session.spawn_transcript_page(&mut view);
         }
@@ -1744,6 +1752,17 @@ async fn run_interactive_surface(
                     session.spawn_library_overview_refresh();
                 }
             }
+            reported = async {
+                if let Some(resume) = &mut program_resume {
+                    resume.report_when_saved().await
+                } else {
+                    std::future::pending::<bool>().await
+                }
+            } => {
+                if reported {
+                    session.track_feature_outcome("terminal_resume_report", "completed", None);
+                }
+            }
             _frame = async {
                 match render_deadline {
                     Some(deadline) => {
@@ -1861,6 +1880,16 @@ async fn run_interactive_surface(
     // switch into a mid-teardown process kill ("shutdown stalled; forced exit.", the live report),
     // so the deadline covers only the leaves that end this process.
     let handing_off = session.open_agents_view || session.pending_selection.is_some();
+    // Clearing on terminal loss (or from a Drop guard) would erase the record
+    // at precisely the moment Rex needs it.
+    let deliberate_exit = handing_off
+        || matches!(
+            session.exit_reason(),
+            "ctrl_d" | "ctrl_c_twice" | "session_request"
+        );
+    if let Some(resume) = program_resume.as_mut().filter(|_| deliberate_exit) {
+        resume.clear();
+    }
     if renderer.is_terminal() && !session.open_agents_view {
         // Leaving the run flushes only the history already loaded and contiguous with
         // the tail: an unfinished page is abandoned (dropping the task aborts its

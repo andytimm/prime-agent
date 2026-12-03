@@ -93,6 +93,8 @@ pub mod onboarding_flow;
 pub mod osc133;
 pub mod osc52;
 pub(crate) mod path_token;
+mod program_resume;
+pub use program_resume::init_program_resume;
 pub(crate) mod program_status;
 pub(crate) mod prompt_highlight;
 pub mod prompt_stash;

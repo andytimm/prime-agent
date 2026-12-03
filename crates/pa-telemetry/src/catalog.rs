@@ -260,8 +260,19 @@ pub const AUTH_CATEGORIES: &[&str] = &[
 ];
 
 pub const FEATURE_NAMES: &[&str] = &[
-    "model", "login", "logout", "effort", "goal", "new", "resume", "fork", "clone", "tree",
-    "feedback", "factory",
+    "model",
+    "login",
+    "logout",
+    "effort",
+    "goal",
+    "new",
+    "resume",
+    "fork",
+    "clone",
+    "tree",
+    "feedback",
+    "factory",
+    "terminal_resume_report",
 ];
 
 pub const FEATURE_OUTCOMES: &[&str] = &[
