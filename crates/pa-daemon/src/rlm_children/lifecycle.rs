@@ -115,7 +115,11 @@ impl SupervisorChildSessionsInner {
         if let Some(request_id) = spawned_by_request_id {
             config["spawnedByRequestId"] = json!(request_id);
         }
-        if let Some(script) = &identity.child_script {
+        if let Some(script) = identity
+            .child_script
+            .as_ref()
+            .filter(|_| !model.starts_with("petal/"))
+        {
             config["script"] = json!(script);
             // The scripted engine rides the identity down the recursion (TS
             // inherits the parent's sessionConfig, so harness children spawn

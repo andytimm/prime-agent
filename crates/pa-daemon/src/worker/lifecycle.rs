@@ -145,6 +145,8 @@ impl Worker {
         }
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.dispose_kernel().await;
+        } else {
+            self.engine.teardown_for_replacement().await;
         }
         self.engine.end_telemetry().await;
         self.release_session_lease();

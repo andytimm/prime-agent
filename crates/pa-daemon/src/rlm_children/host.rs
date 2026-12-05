@@ -87,13 +87,27 @@ async fn resolve_child_model_allowlisted(
     })
     .await
     .context("the allowlist load task join failed")?;
-    match resolve_child_model(
-        &this.agent_dir,
-        reference,
-        identity.model.as_deref(),
-        target,
-        &allowlist,
-    ) {
+    let resolved = if let Some((selector, route)) = reference
+        .filter(|_| surface == "spawn")
+        .and_then(|s| s.strip_prefix("petal/").map(|route| (s, route)))
+    {
+        if !pa_core::kernel::rlm_runtime::configured_petal_routes()
+            .iter()
+            .any(|r| r == route)
+        {
+            bail!("Petal route {route:?} is not enabled. Set PRIME_AGENT_PETAL_BIN and PRIME_AGENT_PETAL_ROUTES before launching Prime.");
+        }
+        crate::model_allowlist::assert_allowed(&allowlist, selector).map(|()| selector.to_string())
+    } else {
+        resolve_child_model(
+            &this.agent_dir,
+            reference,
+            identity.model.as_deref(),
+            target,
+            &allowlist,
+        )
+    };
+    match resolved {
         Ok(model) => Ok(model),
         Err(error) => {
             if let Some(refusal) = error.downcast_ref::<pa_core::models::ModelAllowlistRefusal>() {
@@ -143,6 +157,17 @@ fn create_session_launch_env(
 }
 
 impl RlmSubagentHost for SupervisorChildSessions {
+    fn external_models(&self) -> Vec<pa_core::kernel::rlm_runtime::RlmModelInfo> {
+        pa_core::kernel::rlm_runtime::configured_petal_routes()
+            .into_iter()
+            .map(|id| pa_core::kernel::rlm_runtime::RlmModelInfo {
+                provider: "petal".to_string(),
+                name: format!("Petal: {id}"),
+                id,
+            })
+            .collect()
+    }
+
     fn spawn(&self, request: RlmSpawnRequest) -> RlmHostFuture<RlmSpawnHandle> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
@@ -235,8 +260,18 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         .await?
                     }
                 };
-                assert_thinking_supported(&this.agent_dir, request.thinking.as_deref(), &model)?;
-                let thinking = request.thinking.as_deref().or(identity.thinking.as_deref());
+                let thinking = if model.starts_with("petal/") {
+                    if request.kind != RlmSpawnKind::Subagent || request.factory.is_some() {
+                        bail!("Petal routes are only available for ordinary rlm.spawn subagents");
+                    }
+                    if request.thinking.is_some() {
+                        bail!("Configure thinking in Petal or its adapter, not in rlm.spawn");
+                    }
+                    None
+                } else {
+                    assert_thinking_supported(&this.agent_dir, request.thinking.as_deref(), &model)?;
+                    request.thinking.as_deref().or(identity.thinking.as_deref())
+                };
                 let child_dir = this.child_session_dir(&child_id, &identity)?;
                 // Every spawned child — a decision child included —
                 // presents the subagent runtime identity; the decision

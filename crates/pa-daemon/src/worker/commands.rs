@@ -874,6 +874,8 @@ impl Worker {
         // object, so the #235 engine-drop teardown cannot run yet — dispose explicitly.
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.dispose_kernel().await;
+        } else {
+            self.engine.teardown_for_replacement().await;
         }
         let active_session_id = self.core.lock().unwrap().active_session_id.clone();
         let _ = self.emit_session_closed(&active_session_id, reason.session_closed_reason());
