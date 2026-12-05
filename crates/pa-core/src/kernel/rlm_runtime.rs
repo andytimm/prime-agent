@@ -103,6 +103,38 @@ pub fn normalize_requested_rlm_subagent_model(
     Ok(Some(model.to_string()))
 }
 
+/// Petal routes explicitly opted into by the launching terminal. These are
+/// external-agent selectors, not Prime inference models or credentials.
+#[must_use]
+pub fn configured_petal_routes() -> Vec<String> {
+    if !std::env::var_os("PRIME_AGENT_PETAL_BIN")
+        .is_some_and(|path| std::path::Path::new(&path).is_absolute())
+    {
+        return Vec::new();
+    }
+    let mut routes = std::env::var("PRIME_AGENT_PETAL_ROUTES")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|route| {
+            route.len() <= 192
+                && route.split('/').count() >= 2
+                && route.split('/').all(|part| {
+                    !part.is_empty()
+                        && part != "."
+                        && part != ".."
+                        && part
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"-_.:@".contains(&c))
+                })
+        })
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    routes.sort_unstable();
+    routes.dedup();
+    routes
+}
+
 /// A readable, collision-resistant default name usable as an
 /// agent-message selector, matching the TS product.
 pub fn create_default_rlm_subagent_session_name(prompt: &str, child_id: &str) -> String {

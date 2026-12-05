@@ -219,6 +219,10 @@ pub trait RlmSubagentHost: Send + Sync {
     fn delete_subagent(&self, target: String) -> RlmHostFuture<RlmDeleteSubagentResult>;
     /// A timeout returns snapshots, never errors.
     fn collect(&self, targets: Vec<String>, timeout_ms: u64) -> RlmHostFuture<Vec<RlmChildResult>>;
+    /// Extra delegates that this host can admit via `rlm.spawn`.
+    fn external_models(&self) -> Vec<RlmModelInfo> {
+        Vec::new()
+    }
     /// Rename the current session (`session_id` absent) or one direct
     /// child (TS `rlm.rename`); answers the applied name.
     fn rename(&self, name: String, session_id: Option<String>) -> RlmHostFuture<String>;
@@ -569,10 +573,12 @@ pub fn register_rlm_host_handlers(handlers: &mut HostRequestHandlers, bridge: &A
 
 fn register_find_models(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>) {
     let registry = Arc::clone(&bridge.registry);
+    let host = Arc::clone(&bridge.host);
     handlers.register(
         "rlm.find_models",
         host_handler(move |payload| {
             let registry = Arc::clone(&registry);
+            let host = Arc::clone(&host);
             Box::pin(async move {
                 let data = &payload.data;
                 let Some(query) = data.get("query").and_then(Value::as_str) else {
@@ -589,7 +595,7 @@ fn register_find_models(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHost
                         "rlm.find_models limit must be an integer from 1 to {MAX_RLM_MODEL_SEARCH_LIMIT}"
                     );
                 };
-                let models: Vec<RlmModelInfo> = registry
+                let mut models: Vec<RlmModelInfo> = registry
                     .get_rlm_searchable_models()
                     .into_iter()
                     .map(|model| RlmModelInfo {
@@ -602,6 +608,7 @@ fn register_find_models(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHost
                         },
                     })
                     .collect();
+                models.extend(host.external_models());
                 let matches = find_rlm_model_matches(query, &models, limit as usize);
                 Ok(json!({ "models": matches }))
             })

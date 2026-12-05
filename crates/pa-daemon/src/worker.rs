@@ -441,7 +441,12 @@ impl Worker {
         let (engine, agent_engine): (
             std::sync::Arc<dyn SessionEngine>,
             Option<std::sync::Arc<crate::agent_engine::AgentSessionEngine>>,
-        ) = if decision_child {
+        ) = if let Ok(route) = std::env::var(crate::petal::ROUTE_ENV) {
+            (
+                std::sync::Arc::new(crate::petal::PetalEngine::new(route)),
+                None,
+            )
+        } else if decision_child {
             // The Decision API child runs the decision engine; every other
             // session (scripted or not) runs the agent engine family.
             let engine: std::sync::Arc<dyn SessionEngine> =

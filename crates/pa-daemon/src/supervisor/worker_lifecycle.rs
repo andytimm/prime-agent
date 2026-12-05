@@ -217,7 +217,13 @@ impl Supervisor {
                 ))
             }
         };
-        let model_selection = EngineModelSelection {
+        let petal_binding = session_path
+            .as_deref()
+            .map(Path::new)
+            .map(crate::petal::read_binding)
+            .transpose()?
+            .flatten();
+        let mut model_selection = EngineModelSelection {
             provider: config_object
                 .and_then(|config| config.get("provider"))
                 .and_then(Value::as_str)
@@ -232,6 +238,37 @@ impl Supervisor {
                 .map(str::to_string),
             thinking: requested_thinking,
         };
+        if let Some(binding) = &petal_binding {
+            if model_selection
+                .provider
+                .as_deref()
+                .is_some_and(|p| p != "petal")
+                || model_selection
+                    .model
+                    .as_deref()
+                    .is_some_and(|m| m != binding.route)
+            {
+                return Err(anyhow!(
+                    "A Petal child cannot reopen under a different model"
+                ));
+            }
+            model_selection.provider = Some("petal".to_string());
+            model_selection.model = Some(binding.route.clone());
+        }
+        if model_selection.provider.as_deref() == Some("petal")
+            && (model_selection.api_key.is_some()
+                || script.is_some()
+                || *no_session == Some(true)
+                || (petal_binding.is_none()
+                    && runtime_metadata
+                        .as_ref()
+                        .and_then(|value| value.get("rlmChildId"))
+                        .is_none()))
+        {
+            return Err(anyhow!(
+                "Petal is only supported for durable rlm.spawn subagents"
+            ));
+        }
         if *no_session == Some(true) && session_path.is_some() {
             return Err(anyhow!(
                 "Session cannot be both no-session and session-pathed"

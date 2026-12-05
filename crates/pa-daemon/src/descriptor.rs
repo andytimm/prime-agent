@@ -112,6 +112,22 @@ pub fn worker_launch_env(
             "1".to_string(),
         );
     }
+    if let Some(route) = descriptor
+        .create_command
+        .rest
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|_| {
+            descriptor
+                .create_command
+                .rest
+                .get("provider")
+                .and_then(Value::as_str)
+                == Some("petal")
+        })
+    {
+        env.insert(crate::petal::ROUTE_ENV.to_string(), route.to_string());
+    }
     if let Some(orphan_journal_path) = &descriptor.orphan_process_journal_path {
         env.insert(
             pa_core::kernel::orphan_journal::ORPHAN_PROCESS_JOURNAL_ENV.to_string(),
