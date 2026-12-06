@@ -1393,9 +1393,9 @@ fn agent_messages_route_into_the_inbox_and_targeted_reads_pull_them_back() {
 }
 
 #[test]
-fn acp_explicit_followup_reply_suppresses_automatic_relay() {
+fn acp_followup_relays_final_after_an_interim_message() {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    exercise_acp_family_mcp(&NEXT, AcpFixture::Explicit);
+    exercise_acp_family_mcp(&NEXT, AcpFixture::Interim);
 }
 
 #[test]
@@ -1418,7 +1418,7 @@ fn acp_stop_wins_after_the_reply_reaches_the_adapter() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AcpFixture {
-    Explicit,
+    Interim,
     Auto,
     CrashAtReply,
     StopAtReply,
@@ -1439,7 +1439,7 @@ fn exercise_acp_family_mcp(next: &'static AtomicUsize, scenario: AcpFixture) {
     match scenario {
         AcpFixture::CrashAtReply => std::fs::write(dir.join("crash-at-reply"), "").unwrap(),
         AcpFixture::StopAtReply => std::fs::write(dir.join("stop-at-reply"), "").unwrap(),
-        AcpFixture::Explicit => std::fs::write(dir.join("explicit-reply"), "").unwrap(),
+        AcpFixture::Interim => std::fs::write(dir.join("interim-message"), "").unwrap(),
         AcpFixture::Auto => {}
     }
     let url = spawn_mock_with(next, acp_followup_script, RequestBodies::default());
@@ -1558,9 +1558,9 @@ fn exercise_acp_family_mcp(next: &'static AtomicUsize, scenario: AcpFixture) {
                 .count()
         };
         assert_eq!(count("E2E_INITIAL_FINAL"), 0, "{journal}");
-        let explicit = usize::from(scenario == AcpFixture::Explicit);
-        assert_eq!(count("E2E_EXPLICIT_ANSWER"), explicit, "{journal}");
-        assert_eq!(count("E2E_CHILD_FINAL"), 1 - explicit, "{journal}");
+        let interim = usize::from(scenario == AcpFixture::Interim);
+        assert_eq!(count("E2E_INTERIM_MESSAGE"), interim, "{journal}");
+        assert_eq!(count("E2E_CHILD_FINAL"), 1, "{journal}");
     }
     client.request("kill", &json!({"type":"kill", "activeSessionId":id}));
 }

@@ -416,6 +416,7 @@ pub(super) fn summaries_from_roster(
                 cwd: row_str(&session, "cwd").map(str::to_string),
                 status,
                 activity: has_live_session.then_some(activity),
+                latest_progress_note: row_str(&session, "progressNote").map(str::to_string),
                 is_current,
                 is_streaming,
                 is_compacting,

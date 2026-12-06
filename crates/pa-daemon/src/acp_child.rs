@@ -106,9 +106,15 @@ fn negotiated_mode(mode: PermissionMode, state: &Value) -> Result<Option<&'stati
 }
 
 #[cfg(unix)]
+const FAMILY_PREAMBLE: &str = concat!(
+    "[Prime Agent subagent context: Your final plain-text reply is delivered to your parent automatically; do not duplicate it with send_agent_message.",
+    " Use the `prime_family` MCP tools (`list_agents`, `send_agent_message`, `recent_messages`, `progress_note`)",
+    " for mid-task updates/questions, sibling coordination, and live status.]",
+);
+
+#[cfg(unix)]
 fn follow_up_relay(
     parent_target: Option<&str>,
-    turn: &family_bridge::FamilyTurnState,
     stop: StopReason,
     answer: &str,
     error: Option<&str>,
@@ -118,7 +124,7 @@ fn follow_up_relay(
     };
     let target = parent_target?;
     let text = error.unwrap_or(answer).trim();
-    if text.is_empty() || stop == StopReason::Aborted || turn.parent_was_messaged() {
+    if text.is_empty() || stop == StopReason::Aborted {
         return None;
     }
     Some(AgentMessageSendInput {
@@ -227,7 +233,7 @@ impl AcpEngine {
         let cwd_string = cwd
             .to_str()
             .context("ACP requires a UTF-8 working directory")?;
-        let mut connection = Connection::start(argv, &cwd)?;
+        let mut connection = Connection::start(argv, &cwd, &self.route)?;
         let hello = connection
             .call(
                 "initialize",
@@ -552,7 +558,7 @@ impl SessionEngine for AcpEngine {
                 ensure!(!aborted(), "ACP prompt cancelled before dispatch");
                 #[cfg(unix)]
                 if std::mem::take(&mut session.announce_family) {
-                    prompt[0]["text"] = json!(format!("[Prime Agent subagent context: You are running as a named Prime Agent subagent. You have the `prime_family` MCP server with tools `list_agents`, `send_agent_message` (to message your parent or siblings), `recent_messages`, and `progress_note` (to report brief in-flight status); if MCP tools are deferred in your runtime, load them via ToolSearch for `prime_family`.]\n\n{message}"));
+                    prompt[0]["text"] = json!(format!("{FAMILY_PREAMBLE}\n\n{message}"));
                 }
                 let call = session.connection.call(
                     "session/prompt",
@@ -576,7 +582,9 @@ impl SessionEngine for AcpEngine {
                     },
                 );
                 #[cfg(unix)]
-                if let (Some(bridge), Some(sender), Some(observer)) = (&session.bridge, &self.family_sender, &self.family_observer) {
+                if let (Some(bridge), Some(sender), Some(observer)) =
+                    (&session.bridge, &self.family_sender, &self.family_observer)
+                {
                     tokio::pin!(call);
                     return tokio::select! {
                         biased;
@@ -664,7 +672,6 @@ impl SessionEngine for AcpEngine {
             self.runtime.as_ref(),
             follow_up_relay(
                 parent_target.as_deref(),
-                &self.family_turn,
                 stop,
                 &output.answer,
                 error.as_deref(),

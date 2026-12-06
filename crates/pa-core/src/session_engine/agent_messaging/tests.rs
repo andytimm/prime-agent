@@ -15,6 +15,7 @@ fn observe_rows_carry_the_typed_status_and_activity() {
         cwd: None,
         status: AgentFamilyStatus::Running,
         activity: Some(AgentObserveActivity::Tool),
+        latest_progress_note: Some("running checks".into()),
         is_current: false,
         is_streaming: true,
         is_compacting: false,
@@ -31,6 +32,7 @@ fn observe_rows_carry_the_typed_status_and_activity() {
     let value = row.to_value();
     assert_eq!(value["status"], "running");
     assert_eq!(value["activity"], "tool");
+    assert_eq!(value["latestProgressNote"], "running checks");
 
     row.status = AgentFamilyStatus::Idle;
     row.activity = Some(AgentObserveActivity::User);
@@ -40,8 +42,10 @@ fn observe_rows_carry_the_typed_status_and_activity() {
 
     row.status = AgentFamilyStatus::Inactive;
     row.activity = None;
+    row.latest_progress_note = None;
     let value = row.to_value();
     assert_eq!(value["status"], "inactive");
+    assert!(value.get("latestProgressNote").is_none());
     assert!(
         value.get("activity").is_none(),
         "a member with no live session omits the activity field"
@@ -463,6 +467,7 @@ fn observe_row(active_session_id: &str, is_current: bool) -> AgentObserveSummary
         cwd: None,
         status: AgentFamilyStatus::Running,
         activity: Some(AgentObserveActivity::Model),
+        latest_progress_note: None,
         is_current,
         is_streaming: true,
         is_compacting: false,

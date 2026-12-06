@@ -69,6 +69,7 @@ pub struct AgentObserveSummary {
     /// The live activity of a resident session; `None` for family members
     /// with no live session in this daemon (TS marks the field absent).
     pub activity: Option<AgentObserveActivity>,
+    pub latest_progress_note: Option<String>,
     pub is_current: bool,
     pub is_streaming: bool,
     pub is_compacting: bool,
@@ -111,6 +112,9 @@ impl AgentObserveSummary {
         }
         // The TS summary spreads these facts in only when the row
         // carries them.
+        if let Some(note) = &self.latest_progress_note {
+            row["latestProgressNote"] = json!(note);
+        }
         if let Some(cwd) = &self.cwd {
             row["cwd"] = json!(cwd);
         }

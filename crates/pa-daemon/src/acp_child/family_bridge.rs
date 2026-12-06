@@ -32,45 +32,21 @@ const RECEIPT_TIMEOUT: Duration = Duration::from_secs(95);
 const NOTE_LIMIT: usize = 512;
 
 #[derive(Default)]
-pub(super) struct FamilyTurnState(Mutex<Turn>);
-
-#[derive(Default)]
-struct Turn {
-    parent_messaged: bool,
-    progress_note: Option<String>,
-}
+pub(super) struct FamilyTurnState(Mutex<Option<String>>);
 
 impl FamilyTurnState {
     pub(super) fn reset_turn(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Turn::default();
-    }
-
-    pub(super) fn parent_was_messaged(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .parent_messaged
-    }
-
-    pub(super) fn mark_parent_messaged(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .parent_messaged = true;
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     pub(super) fn set_progress_note(&self, message: String) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .progress_note = Some(message);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(message);
     }
 
     pub(super) fn progress_note(&self) -> Option<String> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .progress_note
             .clone()
     }
 }
@@ -228,19 +204,32 @@ impl<'a> FamilyAddress<'a> {
             .active_session_id
             .as_deref()
             .unwrap_or(&summary.session_id);
+        let name = match (relationship, summary.session_name.as_deref()) {
+            (AgentFamilyRelationship::Parent, name)
+                if name
+                    .is_none_or(|n| n.trim().is_empty() || n == id || n == summary.session_id) =>
+            {
+                "parent"
+            }
+            (_, name) => name.unwrap_or(id),
+        };
         matches!(
             relationship,
             AgentFamilyRelationship::Parent | AgentFamilyRelationship::Sibling
         )
         .then_some(Self {
             id,
-            name: summary.session_name.as_deref().unwrap_or(id),
+            name,
             relationship,
         })
     }
 
     fn with_status(self, summary: &AgentObserveSummary) -> Value {
-        json!({"name":self.name, "id":self.id, "relationship":self.relationship.as_str(), "status":summary.status.as_str()})
+        let mut row = json!({"name":self.name, "id":self.id, "relationship":self.relationship.as_str(), "status":summary.status.as_str()});
+        if let Some(note) = &summary.latest_progress_note {
+            row["latestProgressNote"] = json!(note);
+        }
+        row
     }
 }
 
@@ -363,9 +352,6 @@ impl Call {
                     tracing::debug!(%error, "ACP family message not confirmed");
                     anyhow::anyhow!("Message not confirmed; it may have reached the inbox. Do not retry automatically.")
                 })?;
-                if member.relationship == AgentFamilyRelationship::Parent {
-                    turn_state.mark_parent_messaged();
-                }
                 Ok(
                     json!({"id":receipt.id, "deliveryStatus":receipt.delivery_status.as_str(),
                     "receiverRole":member.relationship.as_str(), "receiverName":member.name}),
@@ -460,16 +446,14 @@ fn run_stdio(capability: &str, mut input: impl BufRead, mut output: impl Write) 
             }}),
             Some("ping") => json!({"result":{}}),
             Some("tools/list") => json!({"result":{"tools":[
-                {"name":"list_agents", "description":"List this child's parent and siblings, with their current status.",
+                {"name":"list_agents", "description":"List this child's parent and siblings, with their status and latest progress note when available.",
                     "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-                {"name":"send_agent_message", "description":"Send a message to the parent or one sibling by exact name or ID.",
+                {"name":"send_agent_message", "description":"Send a mid-task message or question to your parent (default) or a named sibling (set receiver_role=\"sibling\" and receiver_name). Do not duplicate your final plain-text answer.",
                     "inputSchema":{"type":"object","properties":{
                         "message":{"type":"string"},
                         "receiver_role":{"type":"string","enum":["parent","sibling"],"default":"parent"},
                         "receiver_name":{"type":"string","description":"Exact name or ID; required for a sibling."}
-                    },"required":["message"],"additionalProperties":false,
-                        "if":{"properties":{"receiver_role":{"const":"sibling"}},"required":["receiver_role"]},
-                        "then":{"required":["receiver_name"]}}},
+                    },"required":["message"],"additionalProperties":false}},
                 {"name":"recent_messages", "description":"Read bounded transcript previews from the parent or one sibling.",
                     "inputSchema":{"type":"object","properties":{
                         "target":{"type":"string","description":"parent, or a sibling's exact name or ID."},
@@ -575,17 +559,58 @@ mod tests {
                     .0
             );
             assert_eq!(state.progress_note().as_deref(), Some("working"));
-            state.mark_parent_messaged();
-            assert!(state.parent_was_messaged());
             state.reset_turn();
-            assert_eq!(
-                (state.parent_was_messaged(), state.progress_note()),
-                (false, None)
-            );
+            assert_eq!(state.progress_note(), None);
             cancel.cancel();
         };
         let (result, ()) = tokio::join!(bridge.serve(&sender, &observer, &state, &cancel), client);
         result.unwrap();
+    }
+
+    #[test]
+    fn roster_labels_parent_without_changing_id_and_includes_observed_note() {
+        let mut row = AgentObserveSummary {
+            active_session_id: Some("live-1".to_string()),
+            session_id: "sess-1".to_string(),
+            session_name: Some("worker".to_string()),
+            relationship: Some(AgentFamilyRelationship::Parent),
+            runtime_kind: Some("subagent".to_string()),
+            latest_progress_note: Some("checking".into()),
+            cwd: None,
+            status: pa_core::session_engine::agent_messaging::AgentFamilyStatus::Running,
+            activity: None,
+            is_current: false,
+            is_streaming: true,
+            is_compacting: false,
+            attached_clients: 1,
+            message_count: None,
+            queued_count: 0,
+            is_session_active: true,
+            parent_active_session_id: None,
+            parent_session_id: None,
+            rlm_child_id: None,
+            first_message: None,
+            session_file: None,
+        };
+        for (name, label) in [
+            (None, "parent"),
+            (Some("live-1"), "parent"),
+            (Some("sess-1"), "parent"),
+            (Some("lead"), "lead"),
+        ] {
+            row.session_name = name.map(str::to_owned);
+            assert_eq!(
+                FamilyAddress::from_summary(&row).unwrap().with_status(&row),
+                json!({"name":label,"id":"live-1","relationship":"parent","status":"running","latestProgressNote":"checking"})
+            );
+        }
+        row.relationship = Some(AgentFamilyRelationship::Sibling);
+        row.session_name = None;
+        row.latest_progress_note = None;
+        assert_eq!(
+            FamilyAddress::from_summary(&row).unwrap().with_status(&row),
+            json!({"name":"live-1","id":"live-1","relationship":"sibling","status":"running"})
+        );
     }
 
     #[test]

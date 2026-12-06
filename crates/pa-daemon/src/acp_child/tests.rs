@@ -5,18 +5,14 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
-fn parent_follow_up_relays_the_answer_unless_already_sent_this_turn() {
-    let turn = family_bridge::FamilyTurnState::default();
-    let reply = |target| follow_up_relay(target, &turn, StopReason::Stop, "the answer", None);
-    assert!(reply(None).is_none());
-
-    turn.mark_parent_messaged();
-    assert!(reply(Some("actual-parent")).is_none());
-
-    turn.reset_turn();
-    let message = reply(Some("actual-parent")).expect("relay the new turn's answer");
-    assert_eq!(message.target, "actual-parent");
-    assert!(message.message.contains("the answer"));
+fn parent_follow_up_relays_the_final_answer_or_error() {
+    let reply = |target, error| follow_up_relay(target, StopReason::Stop, "the answer", error);
+    assert!(reply(None, None).is_none());
+    let parent = Some("actual-parent");
+    let answer = reply(parent, None).unwrap();
+    assert_eq!(answer.target, "actual-parent");
+    assert_eq!(answer.message, "the answer");
+    assert_eq!(reply(parent, Some("failed")).unwrap().message, "failed");
 }
 
 const ACP_FIXTURE: &str = r#"#!/usr/bin/env python3
@@ -128,7 +124,7 @@ async fn acp_turn_filters_events_declines_permission_and_cancels_on_the_same_con
         "arg with spaces".into(),
         "$(literal)".into(),
     ];
-    let mut connection = Connection::start(&argv, temp.path()).unwrap();
+    let mut connection = Connection::start(&argv, temp.path(), "test").unwrap();
     let token = CancellationToken::new();
     let hello = connection
         .call(
@@ -176,6 +172,20 @@ async fn acp_turn_filters_events_declines_permission_and_cancels_on_the_same_con
         EngineEvent::ToolExecutionEnd { is_error:false, .. },
         EngineEvent::AssistantUpdate { .. }, EngineEvent::AssistantUpdate { .. }, EngineEvent::AssistantUpdate { .. }
     ] if tool_name == "acp"));
+    let updates: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::AssistantUpdate {
+                message: AssistantSnapshot::Wire(message),
+                stream_event: Some(stream),
+            } => Some((
+                stream.get("delta")?.as_str()?,
+                message.pointer("/content/0/text")?.as_str()?,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates, [("answer: ", "answer: "), ("one", "answer: one")]);
 
     let result = connection
         .call(
@@ -212,7 +222,7 @@ async fn permission_callbacks_follow_connection_policy_for_active_prompt() {
         "arg with spaces".into(),
         "$(literal)".into(),
     ];
-    let mut connection = Connection::start(&argv, temp.path()).unwrap();
+    let mut connection = Connection::start(&argv, temp.path(), "test").unwrap();
     let token = CancellationToken::new();
     for (policy, case, expected) in [
         (Bypass, "both", "once"),
@@ -260,7 +270,7 @@ async fn persisted_binding_reopens_without_delivering_history_to_the_turn() {
         "arg with spaces".into(),
         "$(literal)".into(),
     ];
-    let mut connection = Connection::start(&argv, temp.path()).unwrap();
+    let mut connection = Connection::start(&argv, temp.path(), "test").unwrap();
     let token = CancellationToken::new();
     connection
         .call(

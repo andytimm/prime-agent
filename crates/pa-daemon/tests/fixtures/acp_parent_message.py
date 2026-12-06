@@ -88,8 +88,8 @@ for line in sys.stdin:
                                   "params": {"sessionId": params["sessionId"]}}, cancel
                 Path(__file__).with_name("cancel-observed").touch()
                 # Deliberately race a "successful" finish against the cancellation.
-            if Path(__file__).with_name("explicit-reply").exists():
-                family_message("E2E_EXPLICIT_ANSWER")
+            if Path(__file__).with_name("interim-message").exists():
+                family_message("E2E_INTERIM_MESSAGE")
             answer = "E2E_CHILD_FINAL"
         else:
             assert "prime_family" in prompt and "Send the fixture message" in prompt, prompt

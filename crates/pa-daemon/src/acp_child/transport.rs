@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::config::PermissionMode;
 
+const TOOL_SEARCH_ENV: &str = "ENABLE_TOOL_SEARCH";
 const FRAME_LIMIT: usize = 4 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_hours(2);
@@ -33,11 +34,28 @@ pub(super) struct Connection {
     pub(super) permission_mode: PermissionMode,
 }
 
+// Claude Code otherwise defers MCP tools (including Prime's family tools).
+fn configure_tool_search(command: &mut Command, route: &str, inherited: Option<&std::ffi::OsStr>) {
+    let bin = Path::new(command.as_std().get_program());
+    let claude = route.starts_with("claude")
+        || bin
+            .file_name()
+            .is_some_and(|name| name == "claude-agent-acp");
+    if claude && inherited.is_none() {
+        command.env(TOOL_SEARCH_ENV, "false");
+    }
+}
+
 impl Connection {
-    pub(super) fn start(argv: &[String], cwd: &Path) -> Result<Self> {
+    pub(super) fn start(argv: &[String], cwd: &Path, route: &str) -> Result<Self> {
         let permission_mode = PermissionMode::from_env()?;
         let (bin, arguments) = argv.split_first().context("missing ACP executable")?;
         let mut command = Command::new(bin);
+        configure_tool_search(
+            &mut command,
+            route,
+            std::env::var_os(TOOL_SEARCH_ENV).as_deref(),
+        );
         command
             .args(arguments)
             .current_dir(cwd)
@@ -257,6 +275,36 @@ impl Drop for Connection {
             if pa_core::platform::process::kill_process_group_or_pid(pid) {
                 pa_core::kernel::orphan_journal::record_orphan_process_state(pid, false);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eager_claude_tools_only_without_an_operator_override() {
+        for (bin, route, inherited, expected) in [
+            ("/bin/wrapper", "claude-custom/opus", None, Some("false")),
+            ("/bin/claude-agent-acp", "custom", None, Some("false")),
+            ("/bin/agy", "agy/claude-opus-5-5", None, None),
+            ("/bin/wrapper", "claude", Some("true"), None),
+            ("/bin/wrapper", "claude", Some(""), None),
+        ] {
+            let mut command = Command::new(bin);
+            configure_tool_search(&mut command, route, inherited.map(std::ffi::OsStr::new));
+            let overrides: Vec<_> = command.as_std().get_envs().collect();
+            let expected: Vec<_> = expected
+                .map(|value| {
+                    (
+                        std::ffi::OsStr::new(TOOL_SEARCH_ENV),
+                        Some(std::ffi::OsStr::new(value)),
+                    )
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(overrides, expected, "{bin} {route} {inherited:?}");
         }
     }
 }
