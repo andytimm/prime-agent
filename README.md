@@ -13,7 +13,7 @@ A fork to run [Claude Code](https://github.com/agentclientprotocol/claude-agent-
 - **ACP-based**: Built directly on the Agent Client Protocol instead of CLI scraping or wrapper skills. Model selectors work cleanly, and other ACP agents can reuse the same structure. See [`docs/acp-subagents.md`](docs/acp-subagents.md) for details.
 
 ```bash
-cargo install --git https://github.com/andytimm/prime-agent --branch feat/native-acp-subagents pa-cli
+cargo install --git https://github.com/andytimm/prime-agent pa-cli
 ```
 
 ---
