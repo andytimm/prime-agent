@@ -409,6 +409,12 @@ impl LinkAgentMessageController {
             {
                 sender["runtimeKind"] = json!(kind);
             }
+            if let Some(model) = summary
+                .get("model")
+                .and_then(crate::messaging::endpoint_model)
+            {
+                sender["model"] = json!(model);
+            }
             // The sender's durable parent edge rides the block so the receiving
             // session can label the delivery by its TRUE relationship.
             for (field, summary_field) in [
@@ -480,6 +486,9 @@ fn receipt_from_wire(data: &Value, input: AgentMessageSendInput) -> Option<Agent
             .get("sessionName")
             .and_then(Value::as_str)
             .map(str::to_string),
+        target_model: target
+            .get("model")
+            .and_then(crate::messaging::endpoint_model),
         target_runtime_kind: target
             .get("runtimeKind")
             .and_then(Value::as_str)

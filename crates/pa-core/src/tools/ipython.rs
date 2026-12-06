@@ -102,6 +102,7 @@ pub fn sent_agent_message_json(
                 active_session_id,
                 session_id,
                 session_name,
+                model,
             },
     } = sent;
     let delivery = match delivery_status {
@@ -122,6 +123,9 @@ pub fn sent_agent_message_json(
     }
     if let Some(name) = session_name {
         value["target"]["sessionName"] = json!(name);
+    }
+    if let Some(model) = model {
+        value["target"]["model"] = json!(model);
     }
     value
 }
@@ -677,6 +681,7 @@ mod tests {
                 active_session_id: "worker-active".to_string(),
                 session_id: "worker-session".to_string(),
                 session_name: Some("Worker".to_string()),
+                model: None,
             },
         };
         assert_eq!(
@@ -703,6 +708,7 @@ mod tests {
                 active_session_id: "a1".to_string(),
                 session_id: "s1".to_string(),
                 session_name: None,
+                model: None,
             },
         };
         assert_eq!(

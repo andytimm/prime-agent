@@ -370,6 +370,7 @@ mod tests {
             1 => markdown_text().prop_map(|message| {
                 ChatEntry::AgentMessage(Box::new(AgentMessageRow {
                     direction: AgentMessageDirection::Received,
+                    counterpart_model: None,
                     counterpart: "lane".to_string(),
                     message,
                 }))

@@ -478,6 +478,15 @@ fn ledger_edge_matches(edge: &crate::rlm_ledger::RlmLedgerEdge, selector: &str) 
             .is_some_and(|stem| stem == selector)
 }
 
+pub(crate) fn endpoint_model(model: &Value) -> Option<String> {
+    if let Some(selector) = model.as_str() {
+        return (!selector.is_empty()).then(|| selector.to_owned());
+    }
+    let provider = model.get("provider")?.as_str()?;
+    let id = model.get("id").or_else(|| model.get("modelId"))?.as_str()?;
+    (!provider.is_empty() && !id.is_empty()).then(|| format!("{provider}/{id}"))
+}
+
 /// Sender endpoint for an agent-origin message: the source session's live
 /// summary.
 fn sender_endpoint_from_summary(summary: &Value, client_id: &str) -> Value {
@@ -498,6 +507,9 @@ fn sender_endpoint_from_summary(summary: &Value, client_id: &str) -> Value {
         if !name.is_empty() {
             sender["sessionName"] = json!(name);
         }
+    }
+    if let Some(model) = summary.get("model").and_then(endpoint_model) {
+        sender["model"] = json!(model);
     }
     // The durable parent edge rides the supervisor-routed endpoint too, so
     // the receiving session can label the delivery by its TRUE relationship.
@@ -544,6 +556,7 @@ mod tests {
                 "activeSessionId": "ddd444",
                 "sessionId": "sess-kid",
                 "sessionName": "kid",
+                "model": { "provider": "acp", "id": "claude" },
                 "runtimeKind": "subagent",
                 "parentActiveSessionId": "aaa111",
                 "parentSessionId": "sess-a",
@@ -551,6 +564,7 @@ mod tests {
             }),
             "client-1",
         );
+        assert_eq!(sender["model"], "acp/claude");
         assert_eq!(sender["parentActiveSessionId"], "aaa111");
         assert_eq!(sender["parentSessionId"], "sess-a");
         assert_eq!(sender["parentSessionPath"], "/agent/sessions/sess-a.jsonl");
@@ -564,6 +578,7 @@ mod tests {
             }),
             "client-1",
         );
+        assert!(root.get("model").is_none());
         assert!(root.get("parentSessionId").is_none());
         assert!(root.get("parentSessionPath").is_none());
         assert!(root.get("parentActiveSessionId").is_none());

@@ -611,9 +611,15 @@ impl AgentsViewMode {
             Section::Idle => ThemeColor::Warning,
             Section::Inactive => ThemeColor::Dim,
         };
-        let icon_style = theme
+        let accent = crate::acp_accent::acp_accent_color(
+            (row.kind == RowKind::Subagent).then_some(row.model.as_str()),
+        );
+        let mut icon_style = theme
             .fg_style(icon_color)
             .add_modifier(ratatui::style::Modifier::BOLD);
+        if let Some(color) = accent.filter(|_| row.section != Section::Running) {
+            icon_style = icon_style.fg(color);
+        }
         // The indent clips to the name column after the icon prefix, so a deep row keeps the
         // model and cost/age columns in place.
         let indent = truncate_text(
@@ -711,7 +717,11 @@ impl AgentsViewMode {
             "  ".to_string(),
             ratatui::style::Style::default(),
         ));
-        line.push(theme.fg(ThemeColor::Muted, cell(&row.model, layout.model_width)));
+        let muted = theme.fg_style(ThemeColor::Muted);
+        line.push(crate::Span::styled(
+            cell(&row.model, layout.model_width),
+            accent.map_or(muted, |color| muted.fg(color)),
+        ));
         line.push(crate::Span::styled(
             "  ".to_string(),
             ratatui::style::Style::default(),

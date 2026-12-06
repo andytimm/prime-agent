@@ -295,6 +295,7 @@ pub(crate) struct SentAgentMessage {
     pub(crate) message: String,
     pub(crate) delivered: bool,
     pub(crate) counterpart: String,
+    pub(crate) counterpart_model: Option<String>,
 }
 
 /// Parse one `sentAgentMessages` entry; `None` on a malformed record
@@ -316,6 +317,7 @@ pub(crate) fn parse_sent_agent_message(value: &Value) -> Option<SentAgentMessage
     Some(SentAgentMessage {
         message,
         delivered,
+        counterpart_model: crate::acp_accent::wire_model_selector(&target["model"]),
         counterpart,
     })
 }
@@ -460,12 +462,13 @@ mod tests {
             "message": "Ping.",
             "deliveryStatus": "delivered",
             "receiverRole": "parent",
-            "target": { "activeSessionId": "a1", "sessionId": "s1", "sessionName": "Worker" },
+            "target": { "activeSessionId": "a1", "sessionId": "s1", "sessionName": "Worker", "model": "acp/agy" },
         }))
         .expect("delivered receipt");
         assert!(delivered.delivered);
         assert_eq!(delivered.message, "Ping.");
         assert_eq!(delivered.counterpart, "Worker");
+        assert_eq!(delivered.counterpart_model.as_deref(), Some("acp/agy"));
         let by_active = parse_sent_agent_message(&serde_json::json!({
             "id": "agentmsg_2",
             "message": "Ping.",

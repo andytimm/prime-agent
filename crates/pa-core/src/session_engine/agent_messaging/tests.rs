@@ -258,6 +258,7 @@ impl AgentMessageController for RecordingMessageController {
             target_session_id: Some(format!("{}-session", input.target)),
             target: input.target,
             target_session_name: None,
+            target_model: Some("acp/claude".into()),
             target_runtime_kind: Some("top-level".to_string()),
             message: input.message,
             delivery_status: AgentMessageDeliveryStatus::Delivered,
@@ -295,6 +296,7 @@ async fn message_host_handler_round_trip() {
     .unwrap();
     assert_eq!(receipt["target"]["activeSessionId"], "sib-1");
     assert_eq!(receipt["target"]["sessionId"], "sib-1-session");
+    assert_eq!(receipt["target"]["model"], "acp/claude");
     assert_eq!(receipt["target"]["runtimeKind"], "top-level");
     assert_eq!(receipt["message"], "proceed");
     assert_eq!(receipt["deliveryStatus"], "delivered");

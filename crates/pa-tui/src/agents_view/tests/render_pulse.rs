@@ -4,6 +4,27 @@
 use super::*;
 
 #[test]
+fn acp_child_model_and_nonrunning_dots_are_tinted() {
+    let (mut mode, index) = mode_with_row("worker", "acp/claude");
+    mode.rows[index].kind = RowKind::Subagent;
+    for (section, expected) in [
+        (Section::Inactive, vec!["•", "acp/claude"]),
+        (Section::Running, vec!["acp/claude"]),
+        (Section::Idle, vec!["•", "acp/claude"]),
+    ] {
+        mode.rows[index].section = section;
+        let layout = build_layout(&mode.rows, 120);
+        let line = mode.render_row(&mode.rows[index], &layout, 120, /*hovered*/ false);
+        let tinted: Vec<_> = line
+            .iter()
+            .filter(|span| span.style.fg == Some(ratatui::style::Color::Rgb(217, 119, 87)))
+            .map(|span| span.content.trim())
+            .collect();
+        assert_eq!(tinted, expected);
+    }
+}
+
+#[test]
 fn idle_draws_only_on_running_row_pulses() {
     for count in [0, 100, 1000] {
         for running in [false, true] {

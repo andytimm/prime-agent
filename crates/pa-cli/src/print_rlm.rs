@@ -1255,6 +1255,7 @@ impl AgentMessageController for InlineMessages {
             target: target_node.session_id.clone(),
             target_session_id: Some(target_node.session_id.clone()),
             target_session_name: target_node.session_name().filter(|name| !name.is_empty()),
+            target_model: None,
             target_runtime_kind: None,
             message: input.message.clone(),
             delivery_status: status,

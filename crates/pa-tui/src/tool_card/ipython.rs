@@ -611,6 +611,7 @@ fn render_sent_agent_messages(
             let summary = crate::custom_message::render::agent_message_summary_line(
                 direction,
                 &sent.counterpart,
+                sent.counterpart_model.as_deref(),
                 theme,
             );
             let mut row: Line = vec![Span::raw(" ")];

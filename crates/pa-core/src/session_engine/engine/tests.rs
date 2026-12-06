@@ -862,6 +862,7 @@ async fn late_receipts_recorded_before_the_row_lands_apply_on_landing() {
             active_session_id: "a1".to_string(),
             session_id: "s1".to_string(),
             session_name: Some("Worker".to_string()),
+            model: None,
         },
     };
     let recording_tool = ToolDefinition {

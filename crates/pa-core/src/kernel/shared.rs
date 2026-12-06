@@ -196,6 +196,7 @@ pub struct SentAgentMessageTarget {
     pub active_session_id: String,
     pub session_id: String,
     pub session_name: Option<String>,
+    pub model: Option<String>,
 }
 
 /// The `bash()` commands one cell started, summarized for display.
@@ -564,6 +565,10 @@ pub fn parse_sent_agent_message(payload: &Value) -> Option<KernelSentAgentMessag
             session_id: session_id.to_string(),
             session_name: target
                 .get("sessionName")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            model: target
+                .get("model")
                 .and_then(Value::as_str)
                 .map(str::to_string),
         },

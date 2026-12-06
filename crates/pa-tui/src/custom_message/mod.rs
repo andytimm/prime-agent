@@ -107,6 +107,7 @@ pub struct AgentMessageRow {
     /// The counterpart agent's display name (session name, then the id
     /// fallbacks, then `unknown`); the relationship words never render.
     pub counterpart: String,
+    pub counterpart_model: Option<String>,
     /// `details.message` (the body shown expanded; never a collapsed
     /// preview).
     pub message: String,
@@ -378,19 +379,24 @@ fn compaction_outcome_entry(message: &Value, details: &Value) -> ChatEntry {
 fn agent_message_entry(details: &Value) -> Option<ChatEntry> {
     details.get("id").and_then(Value::as_str)?;
     let message = details.get("message").and_then(Value::as_str)?;
-    let from = details.get("from").unwrap_or(&Value::Null);
+    let (direction, peer) = match details["direction"].as_str() {
+        Some("sent") => (AgentMessageDirection::Sent, &details["to"]),
+        Some("queued") => (AgentMessageDirection::Queued, &details["to"]),
+        _ => (AgentMessageDirection::Received, &details["from"]),
+    };
     let counterpart = ["sessionName", "activeSessionId", "clientId", "sessionId"]
         .iter()
         .find_map(|key| {
-            from.get(*key)
+            peer.get(*key)
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .filter(|name| !name.trim().is_empty())
         })
         .unwrap_or_else(|| "unknown".to_string());
     Some(ChatEntry::AgentMessage(Box::new(AgentMessageRow {
-        direction: AgentMessageDirection::Received,
+        direction,
         counterpart,
+        counterpart_model: crate::acp_accent::wire_model_selector(&peer["model"]),
         message: message.to_string(),
     })))
 }
@@ -415,6 +421,7 @@ fn rlm_child_status_row(message: &Value, details: &Value) -> AgentMessageRow {
     let content = custom_content_text(message);
     AgentMessageRow {
         direction: AgentMessageDirection::Received,
+        counterpart_model: None,
         counterpart: rlm_child_session_name(details, &content),
         message: content,
     }
@@ -673,6 +680,23 @@ mod tests {
         };
         assert_eq!(row.counterpart, "model-probe");
         assert_eq!(row.message, "ready");
+    }
+
+    #[test]
+    fn agent_message_decodes_the_counterpart_model_by_direction() {
+        for (direction, expected) in [("received", "acp/agy"), ("sent", "acp/claude")] {
+            let entries = decoded(&json!({
+                "role": "custom", "customType": AGENT_MESSAGE_CUSTOM_TYPE, "display": true,
+                "content": "ping", "details": {
+                    "id": "msg", "message": "ping", "direction": direction,
+                    "from": {"model": "acp/agy"}, "to": {"model": "acp/claude"},
+                },
+            }));
+            let [ChatEntry::AgentMessage(row)] = entries.as_slice() else {
+                panic!("expected agent message: {entries:?}");
+            };
+            assert_eq!(row.counterpart_model.as_deref(), Some(expected));
+        }
     }
 
     #[test]

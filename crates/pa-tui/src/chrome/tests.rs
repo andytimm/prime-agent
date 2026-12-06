@@ -877,6 +877,25 @@ fn top_bar_centers_name_with_cost() {
 }
 
 #[test]
+fn tray_accents_only_the_acp_child_model_label() {
+    let state = ChromeState {
+        tray_depth: Some(1),
+        model_provider: Some("acp".into()),
+        model_id: Some("agy".into()),
+        thinking_suffix: Some("high".into()),
+        service_tier: Some("priority".into()),
+        ..Default::default()
+    };
+    let line = render_tray(&state, &theme(), 120);
+    let tinted: Vec<_> = line
+        .iter()
+        .filter(|span| span.style.fg == Some(ratatui::style::Color::Rgb(91, 156, 246)))
+        .map(|span| span.content.as_str())
+        .collect();
+    assert_eq!(tinted, ["agy:high"]);
+}
+
+#[test]
 fn tray_left_and_right_labels() {
     let state = ChromeState {
         show_manage: true,

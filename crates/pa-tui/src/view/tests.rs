@@ -76,6 +76,7 @@ fn injected_terminal_links_are_not_clickable() {
         })),
         ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
             direction: crate::custom_message::AgentMessageDirection::Received,
+            counterpart_model: None,
             counterpart: "lane".to_string(),
             message: format!("{injected}\n{nested}"),
         })),
@@ -1142,6 +1143,7 @@ fn thinking_tool_assistant() -> ChatEntry {
 fn agent_message_row() -> ChatEntry {
     ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
         direction: crate::custom_message::AgentMessageDirection::Received,
+        counterpart_model: None,
         counterpart: "lane".to_string(),
         message: "hi".to_string(),
     }))

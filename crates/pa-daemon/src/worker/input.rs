@@ -461,6 +461,13 @@ impl Worker {
                         .clone()
                         .unwrap_or_else(|| "top-level".to_string()),
                 });
+                if let Some(model) = summary
+                    .model
+                    .as_ref()
+                    .and_then(crate::messaging::endpoint_model)
+                {
+                    target["model"] = json!(model);
+                }
                 if let Some(name) = summary.session_name.filter(|name| !name.is_empty()) {
                     target["sessionName"] = json!(name);
                 }
@@ -535,6 +542,13 @@ impl Worker {
                     .clone()
                     .unwrap_or_else(|| "top-level".to_string()),
             });
+            if let Some(model) = summary
+                .model
+                .as_ref()
+                .and_then(crate::messaging::endpoint_model)
+            {
+                target["model"] = json!(model);
+            }
             if let Some(name) = summary.session_name.filter(|name| !name.is_empty()) {
                 target["sessionName"] = json!(name);
             }

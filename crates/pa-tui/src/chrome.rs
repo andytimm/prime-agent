@@ -546,7 +546,17 @@ pub fn render_tray_with_hint(
         if !right.is_empty() {
             right.push(Span::styled(" \u{00b7} ".to_string(), dim));
         }
-        right.push(Span::styled(label, dim));
+        let accent = if state.tray_depth.unwrap_or_default() > 0
+            && state.model_provider.as_deref() == Some("acp")
+        {
+            crate::acp_accent::acp_accent_color(Some(&format!("acp/{model}")))
+        } else {
+            None
+        };
+        right.push(Span::styled(
+            label,
+            accent.map_or(dim, |color| dim.fg(color)),
+        ));
     }
     let tier_badge = match state.service_tier.as_deref() {
         Some("priority") => Some("fast"),

@@ -98,6 +98,7 @@ pub struct AgentMessageReceipt {
     /// The target endpoint's session id (TS `target.sessionId`).
     pub target_session_id: Option<String>,
     pub target_session_name: Option<String>,
+    pub target_model: Option<String>,
     pub target_runtime_kind: Option<String>,
     pub message: String,
     pub delivery_status: AgentMessageDeliveryStatus,
@@ -368,6 +369,9 @@ fn receipt_target_value(receipt: &AgentMessageReceipt) -> Value {
         .filter(|kind| !kind.is_empty())
     {
         target["runtimeKind"] = json!(kind);
+    }
+    if let Some(model) = &receipt.target_model {
+        target["model"] = json!(model);
     }
     target
 }

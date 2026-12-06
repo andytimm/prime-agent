@@ -47,12 +47,13 @@ pub(crate) fn text_rows(spans: &Line, width: usize) -> Vec<Line> {
 }
 
 /// The `✉ <label> · <participant>` summary line, with sanctioned divergences from TS:
-/// the `✉` mail envelope (Kevin directive 2026-09-24) renders green (operator directive
+/// the `✉` mail envelope (Kevin directive 2026-09-24) defaults to green (operator directive
 /// 2026-09-24), and the participant is the viewer-relative arrow plus the counterpart's
 /// name (operator directive 2026-09-25).
 pub(crate) fn agent_message_summary_line(
     direction: AgentMessageDirection,
     counterpart: &str,
+    counterpart_model: Option<&str>,
     theme: &Theme,
 ) -> Line {
     let arrow = match direction {
@@ -60,7 +61,13 @@ pub(crate) fn agent_message_summary_line(
         AgentMessageDirection::Sent | AgentMessageDirection::Queued => "\u{2191}",
     };
     vec![
-        Span::styled("\u{2709}".to_string(), theme.fg_style(ThemeColor::Success)),
+        Span::styled(
+            "\u{2709}".to_string(),
+            crate::acp_accent::acp_accent_color(counterpart_model).map_or_else(
+                || theme.fg_style(ThemeColor::Success),
+                |color| Style::default().fg(color),
+            ),
+        ),
         Span::raw(" "),
         Span::styled(
             AGENT_MESSAGE_LABEL.to_string(),
@@ -87,7 +94,12 @@ pub(crate) fn render_agent_message(
     if leading {
         out.push(spacer());
     }
-    let header = agent_message_summary_line(row.direction, &row.counterpart, theme);
+    let header = agent_message_summary_line(
+        row.direction,
+        &row.counterpart,
+        row.counterpart_model.as_deref(),
+        theme,
+    );
     out.extend(text_rows(&header, width));
     if detail.tool_output_expanded() {
         out.extend(agent_message_body(&row.message, theme, width));
@@ -275,6 +287,7 @@ mod tests {
     fn agent_message_header_shape() {
         let row = AgentMessageRow {
             direction: AgentMessageDirection::Received,
+            counterpart_model: None,
             counterpart: "model-probe".to_string(),
             message: "ready".to_string(),
         };
@@ -303,11 +316,31 @@ mod tests {
     }
 
     #[test]
+    fn agent_message_envelope_uses_the_counterpart_model() {
+        use ratatui::style::Color;
+        let theme = theme();
+        for (model, expected) in [
+            ("acp/claude", Some(Color::Rgb(217, 119, 87))),
+            ("acp/agy", Some(Color::Rgb(91, 156, 246))),
+            ("anthropic/claude", theme.fg_style(ThemeColor::Success).fg),
+        ] {
+            let header = agent_message_summary_line(
+                AgentMessageDirection::Received,
+                "peer",
+                Some(model),
+                &theme,
+            );
+            assert_eq!(header[0].style.fg, expected, "{model}");
+        }
+    }
+
+    #[test]
     fn agent_message_header_never_carries_the_body() {
         // An empty body and a long body render the SAME collapsed header.
         for message in ["  \n  ".to_string(), format!("{} end", "word ".repeat(20))] {
             let row = AgentMessageRow {
                 direction: AgentMessageDirection::Received,
+                counterpart_model: None,
                 counterpart: "root".to_string(),
                 message,
             };
@@ -330,6 +363,7 @@ mod tests {
         ] {
             let row = AgentMessageRow {
                 direction,
+                counterpart_model: None,
                 counterpart: "worker".to_string(),
                 message: "ping".to_string(),
             };
@@ -350,6 +384,7 @@ mod tests {
     fn agent_message_body_gutter_when_expanded() {
         let row = AgentMessageRow {
             direction: AgentMessageDirection::Received,
+            counterpart_model: None,
             counterpart: "root".to_string(),
             message: "line one\nline two".to_string(),
         };
