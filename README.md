@@ -1,3 +1,23 @@
+## Fork: Native ACP Subagents (Claude Code & Antigravity)
+
+<p align="center">
+  <img src="docs/assets/acp-subagents.png" alt="Claude Code, Antigravity, and native Prime subagents running side by side" width="520" />
+</p>
+
+A fork to run [Claude Code](https://github.com/agentclientprotocol/claude-agent-acp) and [Antigravity](https://antigravity.google/docs/cli/acp/) as first-class Prime Agent subagents.
+
+**Benefits:**
+
+- **Functions as regular Prime subagents**: `claude` and `agy` operate like regular Prime subagents, including messaging peers, stepping down into subagent sessions, and minimal design hints for agent type.
+- **Native Subscription Use**: Each adapter runs with its regular runtime, tools, and caching—a compliant pattern for Google and Anthropic subscription usage.
+- **ACP-based**: Built directly on the Agent Client Protocol instead of brittle CLI scraping or wrapper skills, so model selectors pass straight through and other ACP agents fit the same surface. See [`docs/acp-subagents.md`](docs/acp-subagents.md) for details.
+
+```bash
+cargo install --git https://github.com/andytimm/prime-agent --branch feat/native-acp-subagents pa-cli
+```
+
+---
+
 <p align="center">
   <a href="https://primeintellect.ai">
     <picture>
@@ -37,24 +57,6 @@ Prime Agent is an open-source coding and research agent for general and long-run
 
 - The **[Recursive Language Model (RLM)](https://www.primeintellect.ai/blog/rlm)** treats context as variables (*prompt-as-a-variable*) and tools like recursive subagents as function calls (*programmatic tool /sub-agent calling*) inside a persistent REPL.
 - The **[Continual Harness](https://arxiv.org/abs/2605.09998)** stores supplemental prompts, memories, skill descriptions, and reusable subagent specifications as durable state that Prime Agent can refine through small, evidence-backed updates, local to the session by default.
-
-## Native ACP Subagents (Claude Code & Antigravity)
-
-<p align="center">
-  <img src="docs/assets/acp-subagents.png" alt="Claude Code, Antigravity, and native Prime subagents running side by side" width="520" />
-</p>
-
-This fork lets you run [Claude Code](https://github.com/agentclientprotocol/claude-agent-acp) (`acp/claude`) and [Antigravity](https://antigravity.google/docs/cli/acp/) (`acp/agy`) as first-class Prime Agent subagents—no wrapper skills or relay glue.
-
-**Benefits:**
-
-- **Prime's full multi-agent model:** spawn, collect, follow up in the same conversation, inspect in `← manage`, and message across parents and siblings (`prime_family` MCP) with subtle terracotta and blue UI accents.
-- **Native subscriptions and prompt caching:** each adapter runs its own signed-in runtime, native tools, and persistent conversation, keeping prompt caching intact across turns on the Claude and Google accounts you already use.
-- **Zero-config, unattended by default:** auto-discovers installed `claude-agent-acp` and `agy` with `acp/claude/<model>`, `acp/agy/<model>`, and `thinking=` pass-through—matching Prime's click-free tool posture out of the box (with opt-in guardrails via `PRIME_AGENT_ACP_PERMISSION_MODE`). See [`docs/acp-subagents.md`](docs/acp-subagents.md) for details.
-
-```bash
-cargo install --git https://github.com/andytimm/prime-agent --branch feat/native-acp-subagents pa-cli
-```
 
 ## Install
 
