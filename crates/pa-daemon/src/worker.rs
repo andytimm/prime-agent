@@ -26,7 +26,7 @@ mod queue;
 
 #[cfg(unix)]
 #[doc(hidden)]
-pub use crate::acp_child::parent_bridge::maybe_run_parent_mcp;
+pub use crate::acp_child::family_bridge::maybe_run_family_mcp;
 pub(crate) use queue::admit_inbox_notice_locked;
 pub use queue::Lane;
 pub use queue::QueuePriority;
@@ -447,7 +447,7 @@ impl Worker {
         ) = if let Ok(route) = std::env::var(crate::acp_child::ROUTE_ENV) {
             let engine = crate::acp_child::AcpEngine::new(route);
             #[cfg(unix)]
-            let engine = engine.with_parent_sender(
+            let engine = engine.with_family_controllers(
                 Arc::clone(&roster_link),
                 config.active_session_id.clone(),
                 worker_token.clone(),

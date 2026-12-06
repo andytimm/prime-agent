@@ -30,6 +30,9 @@ pub const INTERNAL_ENV_PREFIX: &str = "PRIME_AGENT_INTERNAL_";
 /// ACP launch commands belong to the daemon's boot environment, not to individual clients.
 pub const ACP_COMMANDS_ENV: &str = "PRIME_AGENT_ACP_COMMANDS";
 
+/// Adapter permission policy is configured by the daemon operator.
+pub const ACP_PERMISSION_MODE_ENV: &str = "PRIME_AGENT_ACP_PERMISSION_MODE";
+
 /// Collect the launch env from a process-env-like source: everything
 /// except daemon-owned variables (the client side of the wire
 /// contract). The daemon re-applies the same function to a received
@@ -41,7 +44,10 @@ pub fn collect_launch_env(
 ) -> BTreeMap<String, String> {
     source
         .into_iter()
-        .filter(|(key, _)| !key.starts_with(INTERNAL_ENV_PREFIX) && key != ACP_COMMANDS_ENV)
+        .filter(|(key, _)| {
+            !key.starts_with(INTERNAL_ENV_PREFIX)
+                && !matches!(key.as_str(), ACP_COMMANDS_ENV | ACP_PERMISSION_MODE_ENV)
+        })
         .collect()
 }
 
@@ -69,6 +75,7 @@ mod tests {
             ("SSL_CERT_FILE".to_string(), "/certs/ca.pem".to_string()),
             ("PA_MARKER".to_string(), "a-1".to_string()),
             (ACP_COMMANDS_ENV.to_string(), "{}".to_string()),
+            (ACP_PERMISSION_MODE_ENV.to_string(), "bypass".to_string()),
             (
                 "PRIME_AGENT_INTERNAL_DAEMON_WORKER".to_string(),
                 "1".to_string(),

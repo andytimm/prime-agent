@@ -1,6 +1,6 @@
 fn main() {
     #[cfg(unix)]
-    if let Some(code) = pa_daemon::worker::maybe_run_parent_mcp() {
+    if let Some(code) = pa_daemon::worker::maybe_run_family_mcp() {
         std::process::exit(code);
     }
     // Allocator tuning before any thread spawns: the session-load and

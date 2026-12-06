@@ -262,7 +262,6 @@ impl Supervisor {
         }
         if model_selection.provider.as_deref() == Some("acp") {
             if model_selection.api_key.is_some()
-                || model_selection.thinking.is_some()
                 || script.is_some()
                 || *no_session == Some(true)
                 || (acp_binding.is_none()

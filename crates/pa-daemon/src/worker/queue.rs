@@ -218,14 +218,6 @@ pub(crate) fn parse_custom_message(value: Option<&Value>) -> Result<Option<Value
     if custom_type.is_none() {
         return Err(invalid.to_string());
     }
-    if custom_type == Some(AGENT_MESSAGE_SOURCE)
-        && value
-            .pointer("/details/message")
-            .and_then(Value::as_str)
-            .is_some_and(|text| text.starts_with(crate::acp_child::REPLY_PREFIX))
-    {
-        return Err("A tagged parent reply must be sent through agent messaging".to_string());
-    }
     Ok(Some(value.clone()))
 }
 

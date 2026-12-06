@@ -373,6 +373,11 @@ impl LinkAgentMessageController {
         FamilyIdentity::from_summary(summary.as_ref(), &self.active_session_id)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn is_parent(&self, endpoint: &Value) -> bool {
+        row_is_parent(endpoint, &self.family_identity())
+    }
+
     /// The TS `createAgentSessionMessageSender` shape for agent-origin sends: the sending
     /// session's endpoint fields plus the `agent` client identity.
     fn sender_block(&self) -> Value {

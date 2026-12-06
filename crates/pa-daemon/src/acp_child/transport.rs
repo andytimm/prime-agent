@@ -1,6 +1,4 @@
 //! The ACP v1 stdio client.
-#[cfg(unix)]
-use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -12,9 +10,11 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::{timeout, timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
 
+use super::config::PermissionMode;
+
 const FRAME_LIMIT: usize = 4 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
-const TURN_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+const TURN_TIMEOUT: Duration = Duration::from_hours(2);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) enum PromptEvent<'a> {
@@ -30,21 +30,22 @@ pub(super) struct Connection {
     // never discards bytes before we drain the cancelled prompt response.
     frame: Vec<u8>,
     id: u64,
-    #[cfg(unix)]
-    pub(super) parent_permission: Option<super::parent_bridge::ParentPermission>,
+    pub(super) permission_mode: PermissionMode,
 }
 
 impl Connection {
     pub(super) fn start(argv: &[String], cwd: &Path) -> Result<Self> {
-        let (bin, args) = argv.split_first().context("missing ACP executable")?;
+        let permission_mode = PermissionMode::from_env()?;
+        let (bin, arguments) = argv.split_first().context("missing ACP executable")?;
         let mut command = Command::new(bin);
         command
-            .args(args)
+            .args(arguments)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .env_remove(super::ACP_COMMANDS_ENV)
+            .env_remove(pa_types::daemon::launch_env::ACP_COMMANDS_ENV)
+            .env_remove(pa_types::daemon::launch_env::ACP_PERMISSION_MODE_ENV)
             .kill_on_drop(true);
         for (name, _) in std::env::vars_os() {
             if name
@@ -67,8 +68,7 @@ impl Connection {
             output,
             frame: Vec::new(),
             id: 0,
-            #[cfg(unix)]
-            parent_permission: None,
+            permission_mode,
         })
     }
 
@@ -149,13 +149,6 @@ impl Connection {
                 RPC_TIMEOUT
             };
         let mut cancelling = false;
-        #[cfg(unix)]
-        let parent_permission = self
-            .parent_permission
-            .clone()
-            .filter(|scope| scope.is_session(prompt_session.as_ref().and_then(Value::as_str)));
-        #[cfg(unix)]
-        let mut pending_calls = HashSet::new();
         loop {
             let frame = tokio::select! {
                 biased;
@@ -177,24 +170,37 @@ impl Connection {
                     .get("id")
                     .filter(|id| id.is_string() || id.is_number())
                 {
-                    // The native harness decides whether to ask. Except for the
-                    // explicitly opted-in parent bridge tools, decline as before.
                     let params = &frame["params"];
-                    #[cfg(not(unix))]
-                    let selected: Option<&str> = None;
-                    #[cfg(unix)]
                     let selected = (|| {
                         if incoming != "session/request_permission"
+                            || !matches!(self.permission_mode, PermissionMode::Bypass)
                             || frame["jsonrpc"] != "2.0"
                             || cancelling
                             || cancel.is_cancelled()
+                            || prompt_session.as_ref()?.as_str()? != params["sessionId"].as_str()?
                         {
                             return None;
                         }
-                        let scope = parent_permission.as_ref()?;
-                        let id = params.pointer("/toolCall/toolCallId")?.as_str()?;
-                        let option = scope.allow_once(params)?;
-                        pending_calls.remove(id).then_some(option)
+                        let options = params["options"].as_array()?;
+                        let mut seen = std::collections::HashSet::new();
+                        let mut once = None;
+                        let mut always = None;
+                        for option in options {
+                            let id = option["optionId"].as_str()?;
+                            if id.is_empty() || !seen.insert(id) {
+                                return None;
+                            }
+                            match option["kind"].as_str()? {
+                                "allow_once" => {
+                                    once.get_or_insert(id);
+                                }
+                                "allow_always" => {
+                                    always.get_or_insert(id);
+                                }
+                                _ => {}
+                            }
+                        }
+                        once.or(always)
                     })();
                     let reply = if incoming == "session/request_permission" {
                         let outcome = selected.map_or_else(
@@ -223,29 +229,6 @@ impl Connection {
                     && prompt_session.as_ref() == Some(&frame["params"]["sessionId"])
                 {
                     let update = &frame["params"]["update"];
-                    // Require a pending call observed in this prompt. Notifications
-                    // come from the same adapter and are not authentication.
-                    #[cfg(unix)]
-                    if let Some(id) = update["toolCallId"].as_str().filter(|id| {
-                        parent_permission.is_some()
-                            && frame["jsonrpc"] == "2.0"
-                            && matches!(
-                                update["sessionUpdate"].as_str(),
-                                Some("tool_call" | "tool_call_update")
-                            )
-                            && !id.is_empty()
-                            && id.len() <= super::ID_BYTES
-                    }) {
-                        match update["status"].as_str() {
-                            Some("pending") if pending_calls.len() < 256 => {
-                                pending_calls.insert(id.to_owned());
-                            }
-                            Some("in_progress" | "completed" | "failed") => {
-                                pending_calls.remove(id);
-                            }
-                            _ => {}
-                        }
-                    }
                     if !event(PromptEvent::Update(update)) {
                         cancel.cancel();
                     }

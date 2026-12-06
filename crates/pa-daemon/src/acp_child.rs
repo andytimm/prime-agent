@@ -1,7 +1,7 @@
 //! External child turns over ACP v1. The ordinary worker still owns
 //! admission, messages, persistence, notifications, roster and collect.
 #[cfg(unix)]
-pub(crate) mod parent_bridge;
+pub(crate) mod family_bridge;
 mod transport;
 
 use std::collections::HashMap;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{bail, ensure, Context, Result};
-use pa_types::ai::{StopReason, Usage};
+use pa_types::ai::{ModelThinkingLevel, StopReason, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use crate::async_safe_runtime::AsyncSafeRuntime;
 use crate::engine::{
     AssistantSnapshot, BranchSummaryOutcome, BranchSummaryRequest, CompactionOutcome,
-    CompactionRequest, EngineEvent, PromptRequest, SessionEngine, SideQuestionOutcome,
-    SideQuestionRequest,
+    CompactionRequest, EngineEvent, EngineModelSelection, PromptRequest, SessionEngine,
+    SideQuestionOutcome, SideQuestionRequest,
 };
 use transport::{Connection, PromptEvent};
 
@@ -27,55 +27,15 @@ pub(crate) const DELIVERY_OPERATION: &str = "acp_delivery";
 pub(crate) const DELIVERY_UNCERTAIN: &str = "ACP delivery is uncertain after the worker stopped. Prime did not retry it. Check the native conversation or send a fresh instruction here.";
 
 pub(crate) const ROUTE_ENV: &str = "PRIME_AGENT_INTERNAL_ACP_ROUTE";
-use pa_types::daemon::launch_env::ACP_COMMANDS_ENV;
 
-fn valid_route(route: &str) -> bool {
-    !route.is_empty()
-        && route.len() <= 192
-        && route.split('/').all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:@".contains(&byte))
-        })
-}
-
-fn parse_commands(raw: &str) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
-    let commands: std::collections::BTreeMap<String, Vec<String>> = serde_json::from_str(raw)
-        .with_context(|| {
-            format!("{ACP_COMMANDS_ENV} must be a JSON object mapping routes to argv arrays")
-        })?;
-    for (route, argv) in &commands {
-        ensure!(
-            valid_route(route),
-            "Invalid ACP route ID {route:?} in {ACP_COMMANDS_ENV}"
-        );
-        ensure!(
-            argv.first().is_some_and(|bin| Path::new(bin).is_absolute())
-                && argv.iter().all(|arg| !arg.contains('\0')),
-            "ACP route {route:?} in {ACP_COMMANDS_ENV} must have an absolute executable and valid argv"
-        );
-    }
-    Ok(commands)
-}
-
-pub(crate) fn configured_commands() -> Result<std::collections::BTreeMap<String, Vec<String>>> {
-    match std::env::var(ACP_COMMANDS_ENV) {
-        Ok(raw) => parse_commands(&raw),
-        Err(std::env::VarError::NotPresent) => Ok(Default::default()),
-        Err(error) => Err(error).with_context(|| format!("could not read {ACP_COMMANDS_ENV}")),
-    }
-}
-
-pub(crate) fn command_for(route: &str) -> Result<Vec<String>> {
-    configured_commands()?.remove(route).with_context(|| {
-         format!("ACP route {route:?} is not configured. Set {ACP_COMMANDS_ENV} before starting the Prime daemon.")
-     })
-}
+pub(crate) mod config;
+pub(crate) use config::command_for;
+#[cfg(test)]
+use config::parse_commands;
+use config::PermissionMode;
 
 const ANSWER_BYTES: usize = 192 * 1024;
+const TOOL_RESULT_BYTES: usize = 4096;
 const ID_BYTES: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -121,97 +81,127 @@ fn save_binding(path: &Path, binding: &Binding) -> Result<()> {
     result.context("could not save Prime's ACP session binding")
 }
 
-pub(crate) const REPLY_PREFIX: &str = "[prime-parent-reply ";
-pub(crate) const QUESTION_PREFIX: &str = "[Prime question: ";
-
-pub(crate) fn is_parent_question(message: &str) -> bool {
-    message
-        .strip_prefix(QUESTION_PREFIX)
-        .and_then(|text| text.split_once("]\n"))
-        .is_some_and(|(id, _)| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+fn negotiated_mode(mode: PermissionMode, state: &Value) -> Result<Option<&'static str>> {
+    let Some(available) = state
+        .pointer("/modes/availableModes")
+        .and_then(Value::as_array)
+    else {
+        return Ok(None);
+    };
+    let choices: &[&str] = match mode {
+        PermissionMode::Bypass => &["bypassPermissions", "auto"],
+        PermissionMode::Auto => &["auto"],
+        PermissionMode::Default => &["default"],
+        PermissionMode::AcceptEdits => &["acceptEdits", "accept-edits"],
+    };
+    let selected = choices
+        .iter()
+        .copied()
+        .find(|id| available.iter().any(|row| row["id"] == *id));
+    ensure!(
+        selected.is_some() || mode == PermissionMode::Bypass,
+        "ACP agent does not advertise requested permission mode {mode:?}"
+    );
+    Ok(selected)
 }
 
-#[derive(Default)]
-struct AskState {
-    pending: Option<ParentAsk>,
-    // Closing this gate before cancellation prevents new asks in the Stop window.
-    open: bool,
-}
-
-struct ParentAsk {
-    id: String,
-    parent: String,
-    sent: bool,
-    yielded: bool,
-}
-
-impl AskState {
-    fn take_reply(&mut self, sender: &str, message: &str) -> Option<String> {
-        let (id, answer) = message.strip_prefix(REPLY_PREFIX)?.split_once("]\n")?;
-        if answer.trim().is_empty()
-            || !self
-                .pending
-                .as_ref()
-                .is_some_and(|ask| ask.yielded && ask.parent == sender && ask.id == id)
-        {
-            return None;
-        }
-        self.pending.take();
-        Some(answer.to_string())
+#[cfg(unix)]
+fn follow_up_relay(
+    parent_target: Option<&str>,
+    turn: &family_bridge::FamilyTurnState,
+    stop: StopReason,
+    answer: &str,
+    error: Option<&str>,
+) -> Option<pa_core::session_engine::agent_messaging::AgentMessageSendInput> {
+    use pa_core::session_engine::agent_messaging::{
+        AgentFamilyRelationship, AgentMessageSendInput, DEFAULT_AGENT_MESSAGE_MAX_CHARS,
+    };
+    let target = parent_target?;
+    let text = error.unwrap_or(answer).trim();
+    if text.is_empty() || stop == StopReason::Aborted || turn.parent_was_messaged() {
+        return None;
     }
+    Some(AgentMessageSendInput {
+        target: target.to_owned(),
+        message: text.chars().take(DEFAULT_AGENT_MESSAGE_MAX_CHARS).collect(),
+        receiver_role: Some(AgentFamilyRelationship::Parent),
+        delivery_mode: None,
+    })
 }
 
 struct LiveSession {
+    supports_images: bool,
     connection: Connection,
     session: String,
     #[cfg(unix)]
-    bridge: Option<parent_bridge::ParentBridge>,
+    announce_family: bool,
+    #[cfg(unix)]
+    bridge: Option<family_bridge::FamilyBridge>,
 }
 
 pub(crate) struct AcpEngine {
     route: String,
     runtime: Result<AsyncSafeRuntime>,
-    argv: Result<Vec<String>>,
+    command: Result<(Vec<String>, Option<String>)>,
+    thinking: Mutex<Option<ModelThinkingLevel>>,
     file: Mutex<Option<PathBuf>>,
     live: Mutex<Option<LiveSession>>,
     cancel: Mutex<CancellationToken>,
-    ask: Mutex<AskState>,
     #[cfg(unix)]
-    parent_sender: Option<crate::agent_messaging::LinkAgentMessageController>,
+    family_turn: family_bridge::FamilyTurnState,
+    #[cfg(unix)]
+    family_observer: Option<crate::agent_messaging::LinkAgentObserveController>,
+    #[cfg(unix)]
+    family_sender: Option<crate::agent_messaging::LinkAgentMessageController>,
     #[cfg(unix)]
     own_summary: std::sync::Arc<Mutex<Option<Value>>>,
 }
 
 impl AcpEngine {
     pub(crate) fn new(route: String) -> Self {
-        let argv = command_for(&route);
-        Self::with_command(route, argv)
+        let command = config::resolve(&route);
+        Self::with_resolution(route, command)
     }
 
+    #[cfg(test)]
     fn with_command(route: String, argv: Result<Vec<String>>) -> Self {
+        Self::with_resolution(route, argv.map(|argv| (argv, None)))
+    }
+
+    fn with_resolution(route: String, command: Result<(Vec<String>, Option<String>)>) -> Self {
         Self {
             route,
             runtime: AsyncSafeRuntime::new_current_thread(),
-            argv,
+            command,
+            thinking: Mutex::default(),
             file: Mutex::new(None),
             live: Mutex::new(None),
             cancel: Mutex::new(CancellationToken::new()),
-            ask: Mutex::new(AskState::default()),
             #[cfg(unix)]
-            parent_sender: None,
+            family_turn: family_bridge::FamilyTurnState::default(),
             #[cfg(unix)]
-            own_summary: Default::default(),
+            family_observer: None,
+            #[cfg(unix)]
+            family_sender: None,
+            #[cfg(unix)]
+            own_summary: std::sync::Arc::default(),
         }
     }
 
     #[cfg(unix)]
-    pub(crate) fn with_parent_sender(
+    pub(crate) fn with_family_controllers(
         mut self,
         link: std::sync::Arc<crate::supervisor_link::SupervisorLink>,
         active_session_id: String,
         worker_token: String,
     ) -> Self {
-        self.parent_sender = Some(crate::agent_messaging::LinkAgentMessageController::new(
+        self.family_observer = Some(crate::agent_messaging::LinkAgentObserveController::new(
+            std::sync::Arc::clone(&link),
+            active_session_id.clone(),
+            std::sync::Arc::clone(&self.own_summary),
+            None,
+        ));
+        self.family_sender = Some(crate::agent_messaging::LinkAgentMessageController::new(
             link,
             active_session_id,
             worker_token,
@@ -222,8 +212,8 @@ impl AcpEngine {
     }
 
     async fn connect(&self, cancel: &CancellationToken) -> Result<LiveSession> {
-        let argv = self
-            .argv
+        let (argv, model_id) = self
+            .command
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let file = self
@@ -255,20 +245,36 @@ impl AcpEngine {
         );
         #[cfg(unix)]
         let bridge = self
-            .parent_sender
+            .family_sender
             .as_ref()
-            .map(|_| parent_bridge::ParentBridge::bind(&hello))
+            .map(|_| family_bridge::FamilyBridge::bind())
             .transpose()?;
         #[cfg(unix)]
         let mcp_servers = bridge
             .as_ref()
-            .map(parent_bridge::ParentBridge::server_config)
+            .map(family_bridge::FamilyBridge::server_config)
             .transpose()?
             .into_iter()
             .collect::<Vec<_>>();
         #[cfg(not(unix))]
         let mcp_servers = Vec::<Value>::new();
-        let session = if let Some(binding) = saved {
+        #[cfg(unix)]
+        let announce_family = saved.is_none() && bridge.is_some();
+        // Keep Claude ACP children on project/local settings so user-global
+        // interactive plugins (such as single-tool wrappers) do not hide native
+        // coding tools or Prime's session-local `prime_family` MCP tools.
+        let session_meta = (hello.pointer("/agentInfo/name").and_then(Value::as_str)
+            == Some("@agentclientprotocol/claude-agent-acp"))
+        .then(|| {
+            json!({
+                "claudeCode": {
+                    "options": {
+                        "settingSources": ["project", "local"]
+                    }
+                }
+            })
+        });
+        let (session, state) = if let Some(binding) = saved {
             ensure!(
                 binding.route == self.route,
                 "saved ACP session uses a different route"
@@ -291,33 +297,29 @@ impl AcpEngine {
             };
             // Prime already has its own display transcript. Do not render the
             // remote replay as new output or replay any old user prompts.
-            let resumed = connection
-                .call(
-                    method,
-                    json!({
-                        "sessionId":binding.session, "cwd":cwd_string, "mcpServers":mcp_servers
-                    }),
-                    cancel,
-                    |_| true,
-                )
-                .await?;
+            let mut params = json!({
+                "sessionId":binding.session, "cwd":cwd_string, "mcpServers":mcp_servers
+            });
+            if let Some(meta) = &session_meta {
+                params["_meta"] = meta.clone();
+            }
+            let resumed = connection.call(method, params, cancel, |_| true).await?;
             if let Some(session_id) = resumed.get("sessionId") {
                 ensure!(
                     session_id.as_str() == Some(&binding.session),
                     "ACP returned a different session ID when reopening the saved conversation"
                 );
             }
-            binding.session
+            (binding.session, resumed)
         } else {
+            let mut params = json!({
+                "cwd":cwd_string, "mcpServers":mcp_servers
+            });
+            if let Some(meta) = &session_meta {
+                params["_meta"] = meta.clone();
+            }
             let created = connection
-                .call(
-                    "session/new",
-                    json!({
-                        "cwd":cwd_string, "mcpServers":mcp_servers
-                    }),
-                    cancel,
-                    |_| true,
-                )
+                .call("session/new", params, cancel, |_| true)
                 .await?;
             let session = created["sessionId"]
                 .as_str()
@@ -333,15 +335,58 @@ impl AcpEngine {
                     session: session.clone(),
                 },
             )?;
-            session
+            (session, created)
         };
-        #[cfg(unix)]
-        if let Some(bridge) = &bridge {
-            connection.parent_permission = bridge.permission(&session);
+        if let Some(mode_id) = negotiated_mode(connection.permission_mode, &state)? {
+            connection
+                .call(
+                    "session/set_mode",
+                    json!({"sessionId":session,"modeId":mode_id}),
+                    cancel,
+                    |_| true,
+                )
+                .await
+                .with_context(|| format!("ACP could not select permission mode {mode_id:?}"))?;
+        }
+        let thought_level = if state["configOptions"]
+            .as_array()
+            .is_some_and(|opts| opts.iter().any(|opt| opt["id"] == "thought_level"))
+        {
+            match *self.thinking.lock().unwrap() {
+                Some(ModelThinkingLevel::Minimal | ModelThinkingLevel::Low) => Some("low"),
+                Some(ModelThinkingLevel::Medium) => Some("medium"),
+                Some(ModelThinkingLevel::High) => Some("high"),
+                Some(ModelThinkingLevel::Xhigh | ModelThinkingLevel::Max) => Some("xhigh"),
+                Some(ModelThinkingLevel::Off) | None => None,
+            }
+        } else {
+            None
+        };
+        for (id, value) in [
+            ("model", model_id.as_deref()),
+            ("thought_level", thought_level),
+        ] {
+            if let Some(value) = value {
+                connection
+                    .call(
+                        "session/set_config_option",
+                        json!({"sessionId":session,"configId":id,"value":value}),
+                        cancel,
+                        |_| true,
+                    )
+                    .await
+                    .with_context(|| format!("ACP could not select {id} {value:?}"))?;
+            }
         }
         Ok(LiveSession {
+            supports_images: hello
+                .pointer("/agentCapabilities/promptCapabilities/image")
+                .and_then(Value::as_bool)
+                == Some(true),
             connection,
             session,
+            #[cfg(unix)]
+            announce_family,
             #[cfg(unix)]
             bridge,
         })
@@ -359,6 +404,23 @@ impl AcpEngine {
 impl SessionEngine for AcpEngine {
     fn is_acp_child(&self) -> bool {
         true
+    }
+
+    fn configure_create_model(&self, selection: EngineModelSelection) {
+        self.configure_model(selection);
+    }
+
+    fn configure_model(&self, selection: EngineModelSelection) {
+        if let Some(thinking) = selection.thinking {
+            *self.thinking.lock().unwrap() = Some(thinking);
+        }
+    }
+
+    fn effective_thinking_level(&self) -> Option<String> {
+        self.thinking
+            .lock()
+            .unwrap()
+            .map(|level| level.wire_name().to_string())
     }
 
     fn creation_model(&self) -> Option<(String, String)> {
@@ -396,23 +458,12 @@ impl SessionEngine for AcpEngine {
     }
 
     fn abort_in_flight_turn(&self) {
-        let mut ask = self.ask.lock().unwrap();
-        *ask = AskState::default();
         self.cancel.lock().unwrap().cancel();
     }
 
-    fn waiting_for_parent(&self) -> bool {
-        self.ask
-            .lock()
-            .unwrap()
-            .pending
-            .as_ref()
-            .is_some_and(|ask| ask.yielded)
-    }
-
+    #[cfg(unix)]
     fn progress_note(&self) -> Option<String> {
-        self.waiting_for_parent()
-            .then(|| "Waiting for parent reply".to_string())
+        self.family_turn.progress_note()
     }
 
     fn run_prompt(
@@ -423,84 +474,62 @@ impl SessionEngine for AcpEngine {
         emit: &mut dyn FnMut(EngineEvent) -> bool,
     ) {
         let token = CancellationToken::new();
-        let already_aborted = aborted();
-        let mut message = request.message;
-        {
-            let mut ask = self.ask.lock().unwrap();
-            *self.cancel.lock().unwrap() = token.clone();
-            if already_aborted {
-                token.cancel();
-            }
-            let parent_message = request
-                .custom_message
-                .as_ref()
-                .and_then(|row| (row["customType"] == "agent_message").then_some(&row["details"]));
-            let tagged = parent_message
-                .and_then(|details| details["message"].as_str())
-                .filter(|text| text.starts_with(REPLY_PREFIX));
-            if let Some(tagged) = tagged {
-                let sender = parent_message
-                    .and_then(|details| details.pointer("/from/activeSessionId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if let Some(answer) = (!token.is_cancelled())
-                    .then(|| ask.take_reply(sender, tagged))
-                    .flatten()
-                {
-                    message = format!("[answer from parent]\n\n{answer}");
-                } else {
-                    drop(ask);
-                    // The normal queue owns delivery; a stale tagged reply is not a new ACP prompt.
-                    if let Some(row) = request.custom_message {
-                        emit(EngineEvent::CustomMessage(row));
-                    }
-                    emit(EngineEvent::Done(Ok(())));
-                    return;
-                }
-            } else if ask.pending.is_some() && parent_message.is_some() {
-                drop(ask);
-                if let Some(row) = request.custom_message {
-                    emit(EngineEvent::CustomMessage(row));
-                }
-                emit(EngineEvent::Done(Ok(())));
-                return;
-            } else {
-                // A direct operator prompt overrides a wait.
-                ask.pending = None;
-            }
-            ask.open = !token.is_cancelled();
-        }
+        *self.cancel.lock().unwrap() = token.clone();
+        #[cfg(unix)]
+        self.family_turn.reset_turn();
+        #[cfg(unix)]
+        let parent_target = request
+            .custom_message
+            .as_ref()
+            .filter(|_| request.agent_message_id.is_some())
+            .and_then(|row| {
+                let from = row.pointer("/details/from")?;
+                (row["customType"] == "agent_message"
+                    && self.family_sender.as_ref()?.is_parent(from))
+                .then(|| from["activeSessionId"].as_str())?
+                .map(str::to_owned)
+            });
+        let message = request.message;
         if aborted() {
             self.abort_in_flight_turn();
         }
-        let accepted = request.custom_message.map_or_else(
-            || {
-                EngineEvent::UserMessage(json!({
-                    "role":"user","content":message,"timestamp":crate::util::now_ms()
-                }))
-            },
-            EngineEvent::CustomMessage,
-        );
+        let row_blocks = |text: &str, images: &[pa_agent::types::ImageContent]| {
+            let mut blocks = vec![json!({"type":"text","text":text})];
+            blocks.extend(
+                images
+                    .iter()
+                    .map(|img| json!({"type":"image","data":img.data,"mimeType":img.mime_type})),
+            );
+            blocks
+        };
+        let user_row = |text: &str, blocks: &[Value]| {
+            let content = if blocks.len() == 1 {
+                json!(text)
+            } else {
+                json!(blocks)
+            };
+            EngineEvent::UserMessage(
+                json!({"role":"user","content":content,"timestamp":crate::util::now_ms()}),
+            )
+        };
+        let mut prompt = row_blocks(&message, &request.images);
+        let accepted = request
+            .custom_message
+            .map_or_else(|| user_row(&message, &prompt), EngineEvent::CustomMessage);
         if !emit(accepted) || token.is_cancelled() {
             self.abort_in_flight_turn();
             emit(EngineEvent::DoneAborted);
             return;
         }
-        let mut prompt = vec![json!({"type":"text","text":message})];
         for row in &request.batch {
-            prompt.push(json!({"type":"text","text":row.text}));
-            if !emit(EngineEvent::UserMessage(json!({
-                "role":"user","content":row.text,"timestamp":crate::util::now_ms()
-            }))) {
+            let blocks = row_blocks(&row.text, &row.images);
+            if !emit(user_row(&row.text, &blocks)) {
                 token.cancel();
             }
+            prompt.extend(blocks);
         }
         let mut output = TurnOutput::default();
         let result = (|| -> Result<Value> {
-            ensure!(
-                request.images.is_empty() && request.batch.iter().all(|row| row.images.is_empty()),
-                "ACP subagents currently accept text only"
-            );
             let runtime = self
                 .runtime
                 .as_ref()
@@ -510,10 +539,21 @@ impl SessionEngine for AcpEngine {
                 Some(session) => session,
                 None => runtime.block_on(self.connect(&token))?,
             };
+            if !session.supports_images
+                && (!request.images.is_empty()
+                    || request.batch.iter().any(|row| !row.images.is_empty()))
+            {
+                *live = Some(session);
+                bail!("This ACP adapter does not support image prompts");
+            }
             let response = runtime.block_on(async {
                 // Setup can take long enough for Stop to win. Consult the
                 // worker flag as well as the token before attempting dispatch.
                 ensure!(!aborted(), "ACP prompt cancelled before dispatch");
+                #[cfg(unix)]
+                if std::mem::take(&mut session.announce_family) {
+                    prompt[0]["text"] = json!(format!("[Prime Agent subagent context: You are running as a named Prime Agent subagent. You have the `prime_family` MCP server with tools `list_agents`, `send_agent_message` (to message your parent or siblings), `recent_messages`, and `progress_note` (to report brief in-flight status); if MCP tools are deferred in your runtime, load them via ToolSearch for `prime_family`.]\n\n{message}"));
+                }
                 let call = session.connection.call(
                     "session/prompt",
                     json!({"sessionId":session.session, "prompt":prompt}),
@@ -526,23 +566,25 @@ impl SessionEngine for AcpEngine {
                                 .filter(|id| !id.is_empty() && id.len() <= ID_BYTES);
                             let title = observed_title(tool)
                                 .or_else(|| native_id.and_then(|id| output.known_title(id)));
-                            output.declined_permission = Some(match (title, native_id) {
-                                (Some(title), _) => format!(" for {title:?}"),
-                                (None, Some(id)) => format!(" for ACP tool ID {id:?}"),
-                                (None, None) => String::new(),
+                            output.declined_permissions.push(match (title, native_id) {
+                                (Some(title), _) => format!("{title:?}"),
+                                (None, Some(id)) => format!("ACP tool ID {id:?}"),
+                                (None, None) => "unnamed ACP tool".to_string(),
                             });
                             true
                         }
                     },
                 );
                 #[cfg(unix)]
-                if let (Some(bridge), Some(sender)) = (&session.bridge, &self.parent_sender) {
+                if let (Some(bridge), Some(sender), Some(observer)) = (&session.bridge, &self.family_sender, &self.family_observer) {
+                    tokio::pin!(call);
                     return tokio::select! {
                         biased;
-                        result = call => result,
-                        result = bridge.serve(sender, &self.ask, &token) => {
+                        result = &mut call => result,
+                        result = bridge.serve(sender, observer, &self.family_turn, &token) => {
                             result?;
-                            bail!("ACP parent message bridge stopped unexpectedly");
+                            // Accept stopped on cancellation. Let transport finish session/cancel.
+                            call.await
                         }
                     };
                 }
@@ -556,22 +598,6 @@ impl SessionEngine for AcpEngine {
             response
         })();
         let stopped = aborted();
-        let yielded = {
-            let mut ask = self.ask.lock().unwrap();
-            ask.open = false;
-            let clean_yield = !stopped
-                && !token.is_cancelled()
-                && result
-                    .as_ref()
-                    .is_ok_and(|response| response["stopReason"] == "end_turn")
-                && ask.pending.as_ref().is_some_and(|ask| ask.sent);
-            if clean_yield {
-                ask.pending.as_mut().expect("pending ask checked").yielded = true;
-            } else {
-                ask.pending = None;
-            }
-            clean_yield
-        };
         let (stop, error) = if token.is_cancelled() || stopped {
             (StopReason::Aborted, None)
         } else {
@@ -579,11 +605,7 @@ impl SessionEngine for AcpEngine {
                 Ok(response) => match response["stopReason"].as_str() {
                     Some("end_turn") if output.answer.trim().is_empty() => {
                         let base = "ACP agent ended the turn without returning assistant text";
-                        let error = if let Some(tool) = &output.declined_permission {
-                            format!(
-                                "{base}; Prime declined permission{tool} (ACP outcome: cancelled)"
-                            )
-                        } else {
+                        let error = if output.declined_permissions.is_empty() {
                             match output
                                 .last_tool
                                 .as_ref()
@@ -600,6 +622,11 @@ impl SessionEngine for AcpEngine {
                                 }
                                 Some((None, None)) | None => base.to_string(),
                             }
+                        } else {
+                            let tools = output.declined_permissions.join(", ");
+                            format!(
+                                "{base}; Prime declined permission for {tools} (ACP outcome: cancelled)"
+                            )
                         };
                         (StopReason::Error, Some(error))
                     }
@@ -624,9 +651,30 @@ impl SessionEngine for AcpEngine {
                 is_error: true,
             });
         }
-        if yielded {
-            emit(EngineEvent::Done(Ok(())));
-            return;
+        if !output.answer.trim().is_empty() && !output.declined_permissions.is_empty() {
+            output.answer.push_str("\n\n[Blocked by ACP permission: ");
+            output
+                .answer
+                .push_str(&output.declined_permissions.join(", "));
+            output.answer.push(']');
+        }
+        #[cfg(unix)]
+        if let (Some(sender), Ok(runtime), Some(input)) = (
+            self.family_sender.as_ref(),
+            self.runtime.as_ref(),
+            follow_up_relay(
+                parent_target.as_deref(),
+                &self.family_turn,
+                stop,
+                &output.answer,
+                error.as_deref(),
+            ),
+        ) {
+            if let Err(err) = runtime.block_on(
+                sender.send_agent_message_cancellable(input, &|| token.is_cancelled() || aborted()),
+            ) {
+                eprintln!("Could not relay ACP follow-up to parent: {err:#}");
+            }
         }
         let answer = self.assistant(&output.answer, stop, error.as_deref());
         if !output.open {
@@ -691,7 +739,7 @@ struct TurnOutput {
     answer: String,
     open: bool,
     active_tools: HashMap<String, ActiveTool>,
-    declined_permission: Option<String>,
+    declined_permissions: Vec<String>,
     last_tool: Option<ObservedTool>,
 }
 
@@ -707,9 +755,12 @@ struct ObservedTool {
 }
 
 fn observed_title(tool: &Value) -> Option<&str> {
-    let title = tool["title"]
-        .as_str()
-        .filter(|title| !title.trim().is_empty())?;
+    let title = ["title", "kind"].into_iter().find_map(|key| {
+        tool[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+    })?;
     Some(&title[..title.floor_char_boundary(title.len().min(160))])
 }
 
@@ -736,18 +787,6 @@ impl TurnOutput {
             Some("agent_message_chunk")
                 if update.pointer("/content/type") == Some(&json!("text")) =>
             {
-                if engine
-                    .ask
-                    .lock()
-                    .unwrap()
-                    .pending
-                    .as_ref()
-                    .is_some_and(|ask| ask.sent)
-                {
-                    // A successful ask, not the adapter's wording, owns the
-                    // outcome. The worker's run-end closes any earlier stream.
-                    return true;
-                }
                 let Some(chunk) = update.pointer("/content/text").and_then(Value::as_str) else {
                     return true;
                 };
@@ -820,8 +859,7 @@ impl TurnOutput {
                             title: title.map(str::to_string),
                         },
                     );
-                    let title = update["title"].as_str().unwrap_or("ACP tool");
-                    let title = &title[..title.floor_char_boundary(title.len().min(160))];
+                    let title = title.unwrap_or("ACP tool");
                     if !emit(EngineEvent::ToolExecutionStart {
                         tool_call_id: id,
                         tool_name: "acp".to_string(),
@@ -835,9 +873,49 @@ impl TurnOutput {
                         .remove(native_id)
                         .map(|tool| (status, tool))
                 }) {
+                    let mut summary = String::new();
+                    for text in update["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|item| {
+                            item.pointer("/content/text")
+                                .or_else(|| item.get("text"))
+                                .and_then(Value::as_str)
+                        })
+                        .filter(|text| !text.is_empty())
+                    {
+                        if !summary.is_empty() {
+                            summary.push('\n');
+                        }
+                        let remaining = TOOL_RESULT_BYTES - summary.len();
+                        summary
+                            .push_str(&text[..text.floor_char_boundary(remaining.min(text.len()))]);
+                        if text.len() >= remaining {
+                            break;
+                        }
+                    }
+                    if summary.is_empty() && !update["rawOutput"].is_null() {
+                        let raw = &update["rawOutput"];
+                        let encoded;
+                        let text = if let Some(text) = raw.as_str() {
+                            text
+                        } else {
+                            encoded = raw.to_string();
+                            &encoded
+                        };
+                        summary.push_str(
+                            &text[..text.floor_char_boundary(TOOL_RESULT_BYTES.min(text.len()))],
+                        );
+                    }
+                    let content = if summary.is_empty() {
+                        vec![]
+                    } else {
+                        vec![json!({"type":"text","text":summary})]
+                    };
                     return emit(EngineEvent::ToolExecutionEnd {
                         tool_call_id: id,
-                        result: json!({"content":[]}),
+                        result: json!({"content":content}),
                         is_error: status == "failed",
                     });
                 }

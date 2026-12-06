@@ -386,11 +386,6 @@ pub trait SessionEngine: Send + Sync {
         false
     }
 
-    /// An ACP child has yielded its native turn and awaits its parent's answer.
-    fn waiting_for_parent(&self) -> bool {
-        false
-    }
-
     /// The session's newest accepted progress note; engines without a note
     /// store report `None`.
     fn progress_note(&self) -> Option<String> {

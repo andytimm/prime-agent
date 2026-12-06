@@ -468,7 +468,14 @@ impl TurnRunner {
             message: first.message.clone(),
             images: first.images.clone(),
             source: "user".to_string(),
-            agent_message_id: None,
+            // A custom row alone is not evidence of agent-message delivery.
+            agent_message_id: first
+                .agent_message
+                .as_ref()
+                .and(first.custom_message.as_ref())
+                .and_then(|row| row.pointer("/details/id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             custom_message: first.custom_message.clone(),
         };
         // `message_update` frames park in a single slot; other frames go

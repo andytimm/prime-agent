@@ -716,10 +716,7 @@ impl Worker {
             let detached = self.pending_detached_completions();
             {
                 let core = self.core.lock().unwrap();
-                if detached + queued_completion_deliveries(&core) == 0
-                    && !self.engine.waiting_for_parent()
-                    && self.is_idle(&core)
-                {
+                if detached + queued_completion_deliveries(&core) == 0 && self.is_idle(&core) {
                     return;
                 }
             }

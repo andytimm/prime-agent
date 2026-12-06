@@ -5,48 +5,18 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
-fn tagged_reply_requires_current_yield_and_parent_and_is_consumed_at_most_once() {
-    let engine = AcpEngine::with_command(
-        "fixture/default".into(),
-        Err(anyhow::anyhow!("must not connect")),
-    );
-    let mut state = engine.ask.lock().unwrap();
-    state.pending = Some(ParentAsk {
-        id: "ask-id".into(),
-        parent: "actual-parent".into(),
-        sent: true,
-        yielded: false,
-    });
-    let reply = "[prime-parent-reply ask-id]\nconfirmed answer";
-    assert!(state.take_reply("actual-parent", reply).is_none());
-    state.pending.as_mut().unwrap().yielded = true;
-    assert!(state.take_reply("sibling", reply).is_none());
-    assert!(state
-        .take_reply("actual-parent", "[prime-parent-reply other-id]\nwrong ask")
-        .is_none());
-    drop(state);
-    assert!(engine.waiting_for_parent());
-    engine.abort_in_flight_turn();
-    assert!(!engine.waiting_for_parent());
-    assert!(engine
-        .ask
-        .lock()
-        .unwrap()
-        .take_reply("actual-parent", reply)
-        .is_none());
-    let mut restarted = AskState::default();
-    assert!(restarted.take_reply("actual-parent", reply).is_none());
-    restarted.pending = Some(ParentAsk {
-        id: "ask-id".into(),
-        parent: "actual-parent".into(),
-        sent: true,
-        yielded: true,
-    });
-    assert_eq!(
-        restarted.take_reply("actual-parent", reply).as_deref(),
-        Some("confirmed answer")
-    );
-    assert!(restarted.take_reply("actual-parent", reply).is_none());
+fn parent_follow_up_relays_the_answer_unless_already_sent_this_turn() {
+    let turn = family_bridge::FamilyTurnState::default();
+    let reply = |target| follow_up_relay(target, &turn, StopReason::Stop, "the answer", None);
+    assert!(reply(None).is_none());
+
+    turn.mark_parent_messaged();
+    assert!(reply(Some("actual-parent")).is_none());
+
+    turn.reset_turn();
+    let message = reply(Some("actual-parent")).expect("relay the new turn's answer");
+    assert_eq!(message.target, "actual-parent");
+    assert!(message.message.contains("the answer"));
 }
 
 const ACP_FIXTURE: &str = r#"#!/usr/bin/env python3
@@ -59,8 +29,8 @@ def send(**message):
     print(json.dumps({"jsonrpc":"2.0", **message}), flush=True)
 def read():
     return json.loads(sys.stdin.readline())
-def notify(session, kind, **kwargs):
-    send(method="session/update", params={"sessionId":session,"update":{"sessionUpdate":kind,**kwargs}})
+def notify(session, update_type, **kwargs):
+    send(method="session/update", params={"sessionId":session,"update":{"sessionUpdate":update_type,**kwargs}})
 for line in sys.stdin:
     f = json.loads(line)
     m = f["method"]; p = f["params"]
@@ -69,13 +39,22 @@ for line in sys.stdin:
         output = {"protocolVersion":1,"agentCapabilities":{"loadSession":True}}
         if identity in ("agy", "name-only"):
             output["agentInfo"] = {"name":"Antigravity ACP Server","version":"1.5.25"}
+        elif identity == "claude":
+            output["agentInfo"] = {"name":"@agentclientprotocol/claude-agent-acp","version":"0.115.0"}
         if identity in ("agy", "capability-only"):
             output["agentCapabilities"]["_meta"] = {"antigravity":{"autoReview":True}}
     elif m == "session/new":
-        server = next((s["name"] for s in p["mcpServers"]), "prime_parent")
+        if identity == "claude":
+            assert p.get("_meta") == {"claudeCode":{"options":{"settingSources":["project","local"]}}}, p
+        else:
+            assert "_meta" not in p, p
         output = {"sessionId":"acp-a"}
     elif m == "session/load":
         assert p["sessionId"] == "acp-a"
+        if identity == "claude":
+            assert p.get("_meta") == {"claudeCode":{"options":{"settingSources":["project","local"]}}}, p
+        else:
+            assert "_meta" not in p, p
         notify("acp-a", "agent_message_chunk", content={"type":"text","text":"old transcript"})
         output = {}
     elif m == "session/prompt":
@@ -86,34 +65,28 @@ for line in sys.stdin:
             assert read() == {"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}
             output = {"stopReason":"cancelled"}
         elif prompt.startswith("permission "):
-            mode = prompt.split()[1]
-            name = f"mcp_{server}_send_parent_message"
-            tool = {"name":name,"toolCallId":"t1","rawInput":{"message":"hello"}}
-            options = [{"kind":"allow_always","optionId":"always","name":"Always"},
-                       {"kind":"reject_once","optionId":"reject","name":"Reject"},
-                       {"kind":"allow_once","optionId":"native-once","name":"Once"}]
-            sid = session
-            if mode == "ask":
-                tool.update(name=f"mcp_{server}_ask_parent", rawInput={"message":"question?","toolSummary":"Ask parent"})
-            if mode == "session": sid = "wrong session"
-            if mode == "name": tool["name"] = "mcp_prime_parent_send_parent_message"
-            if mode == "tool": tool["name"] = f"mcp_{server}_send_parent_message_extra"
-            if mode == "title": tool["title"] = tool.pop("name")
-            if mode == "args": tool["rawInput"]["recipient"] = "sibling"
-            if mode == "empty": tool["rawInput"]["message"] = "  "
-            if mode == "raw": tool.pop("rawInput")
-            if mode == "summary": tool["rawInput"]["toolSummary"] = {"not":"text"}
-            if mode == "call": tool["toolCallId"] = "wrong-tool-call"
-            if mode == "once": options.pop()
-            if mode == "alias": options[0]["optionId"] = "native-once"
-            notify(session,"tool_call",toolCallId="t1",title="Untrusted display label",status="in_progress")
-            notify(session,"tool_call_update",toolCallId="t1",status="pending")
-            if mode == "completed": notify(session,"tool_call_update",toolCallId="t1",status="completed")
-            send(id="permission",method="session/request_permission",params={
-                "sessionId":sid,"toolCall":tool,"options":options})
-            expected = {"outcome":"selected","optionId":"native-once"} if mode in ("send", "ask") else {"outcome":"cancelled"}
-            got = read()
-            assert got == {"jsonrpc":"2.0","id":"permission","result":{"outcome":expected}}, (mode, got)
+            _, case, expected_id = prompt.split()
+            options = [{"kind":"reject_once","optionId":"no","name":"Reject"},
+                       {"kind":"allow_always","optionId":"always","name":"Always"},
+                       {"kind":"allow_once","optionId":"once","name":"Once"}]
+            if case == "persistent": options.pop()
+            if case == "reject": options = options[:1]
+            if case == "ambiguous": options[0]["optionId"] = "once"
+            send(id="permission", method="session/request_permission", params={
+                "sessionId":"other" if case == "foreign" else session,
+                "toolCall":{"toolCallId":"x","title":"Run command"},"options":options})
+            expected = {"outcome":"cancelled"} if expected_id == "none" else {"outcome":"selected","optionId":expected_id}
+            assert read() == {"jsonrpc":"2.0","id":"permission","result":{"outcome":expected}}
+            output = {"stopReason":"end_turn"}
+        elif prompt == "blocked with answer":
+            for title in ("First tool", "Second tool"):
+                send(id=title,method="session/request_permission",params={
+                    "sessionId":session,"toolCall":{"toolCallId":title,"title":title},"options":[]})
+                read()
+            notify(session,"tool_call",toolCallId="t1",kind="execute")
+            notify(session,"tool_call_update",toolCallId="t1",status="completed",
+                   content=[{"type":"content","content":{"type":"text","text":"completed fixture"}}])
+            notify(session,"agent_message_chunk",content={"type":"text","text":"partial answer"})
             output = {"stopReason":"end_turn"}
         elif prompt in ("declined", "empty", "whitespace", "pending", "no tools"):
             notify(session,"agent_thought_chunk",content={"type":"text","text":"not an answer"})
@@ -228,111 +201,36 @@ async fn acp_turn_filters_events_declines_permission_and_cancels_on_the_same_con
 }
 
 #[tokio::test]
-async fn parent_permission_follows_the_negotiated_adapter_not_the_route() {
+async fn permission_callbacks_follow_connection_policy_for_active_prompt() {
+    use PermissionMode::{AcceptEdits, Auto, Bypass, Default};
     let temp = tempfile::tempdir().unwrap();
     let bin = temp.path().join("adapter");
-    std::fs::write(&bin, ACP_FIXTURE).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for (route, identity, allowed) in [
-        ("arbitrary/alias", "agy", true),
-        ("agy/default", "other", false),
-        ("agy/default", "name-only", false),
-        ("agy/default", "capability-only", false),
-    ] {
-        let engine = AcpEngine::with_command(
-            route.into(),
-            Ok(vec![
-                bin.to_str().unwrap().into(),
-                "arg with spaces".into(),
-                "$(literal)".into(),
-                identity.into(),
-            ]),
-        )
-        .with_parent_sender(
-            std::sync::Arc::new(crate::supervisor_link::SupervisorLink::new(
-                temp.path().join("unused.sock"),
-            )),
-            "fixture-child".into(),
-            "unused-token".into(),
-        );
-        engine.set_session_file(temp.path().join(format!("{identity}.jsonl")));
-        let token = CancellationToken::new();
-        let mut live = engine.connect(&token).await.unwrap();
-        let mut declined = 0;
-        live.connection.call("session/prompt", json!({
-            "sessionId":live.session,
-            "prompt":[{"type":"text","text":if allowed {"permission send"} else {"permission off"}}]
-        }), &token, |event| {
-            declined += usize::from(matches!(event, PromptEvent::PermissionDeclined(_)));
-            true
-        }).await.unwrap_or_else(|error| panic!("{identity}: {error}"));
-        assert_eq!(declined, usize::from(!allowed), "{identity}");
-    }
-}
-
-#[tokio::test]
-async fn agy_parent_permission_is_session_local_and_allow_once_only() {
-    let temp = tempfile::tempdir().unwrap();
-    let bin = temp.path().join("fake-acp");
     std::fs::write(&bin, ACP_FIXTURE).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
     let argv = vec![
         bin.to_str().unwrap().into(),
         "arg with spaces".into(),
         "$(literal)".into(),
-        "agy".into(),
     ];
     let mut connection = Connection::start(&argv, temp.path()).unwrap();
     let token = CancellationToken::new();
-    let hello = connection
-        .call(
-            "initialize",
-            json!({"protocolVersion":1,"clientCapabilities":{}}),
-            &token,
-            |_| true,
-        )
-        .await
-        .unwrap();
-    let bridge = parent_bridge::ParentBridge::bind(&hello).unwrap();
-    let opened = connection
-        .call(
-            "session/new",
-            json!({"cwd":temp.path(),"mcpServers":[bridge.server_config().unwrap()]}),
-            &token,
-            |_| true,
-        )
-        .await
-        .unwrap();
-    for mode in [
-        "off",
-        "session",
-        "name",
-        "tool",
-        "title",
-        "args",
-        "empty",
-        "raw",
-        "summary",
-        "call",
-        "completed",
-        "once",
-        "alias",
-        "send",
-        "ask",
+    for (policy, case, expected) in [
+        (Bypass, "both", "once"),
+        (Bypass, "persistent", "always"),
+        (Bypass, "foreign", "none"),
+        (Bypass, "reject", "none"),
+        (Bypass, "ambiguous", "none"),
+        (Auto, "both", "none"),
+        (Default, "both", "none"),
+        (AcceptEdits, "both", "none"),
     ] {
-        if mode == "session" {
-            connection.parent_permission = bridge.permission(opened["sessionId"].as_str().unwrap());
-        }
-        let mut declined = 0;
-        connection.call("session/prompt", json!({"sessionId":opened["sessionId"], "prompt":[{"type":"text","text":format!("permission {mode}")}]}), &token, |event| {
-            declined += usize::from(matches!(event, PromptEvent::PermissionDeclined(_)));
+        connection.permission_mode = policy;
+        let mut declined = false;
+        connection.call("session/prompt", json!({"sessionId":"s", "prompt":[{"type":"text","text":format!("permission {case} {expected}")}]}), &token, |event| {
+            declined |= matches!(event, PromptEvent::PermissionDeclined(_));
             true
-        }).await.unwrap_or_else(|error| panic!("{mode}: {error}"));
-        assert_eq!(
-            declined,
-            usize::from(!matches!(mode, "session" | "send" | "ask")),
-            "{mode}"
-        );
+        }).await.unwrap();
+        assert_eq!(declined, expected == "none" && case != "foreign");
     }
 }
 
@@ -418,15 +316,30 @@ for line in sys.stdin:
     method = req["method"]
     params = req.get("params", {})
     if method == "initialize":
-        result = {"protocolVersion":1,"agentCapabilities":{"loadSession":True},"authMethods":[]}
-    elif method == "session/new":
-        result = {"sessionId":"fixture-session-id"}
-    elif method == "session/load":
+        result = {"protocolVersion":1,"agentCapabilities":{"loadSession":True,"promptCapabilities":{"image":True}},"authMethods":[]}
+    elif method in ("session/new", "session/load"):
+        if method == "session/load":
+            assert params["sessionId"] == "fixture-session-id"
+        settings = {}
+        result = {"sessionId":"fixture-session-id", "configOptions":[{"id":"thought_level"}],
+                  "modes":{"availableModes":[{"id":s} for s in ("bypassPermissions", "auto", "default", "acceptEdits")]}}
+    elif method == "session/set_mode":
         assert params["sessionId"] == "fixture-session-id"
+        settings["mode"] = params["modeId"]
+        result = {}
+    elif method == "session/set_config_option":
+        assert params["sessionId"] == "fixture-session-id"
+        settings[params["configId"]] = params["value"]
         result = {}
     elif method == "session/prompt":
+        import os
+        mode = os.environ.get("PRIME_AGENT_ACP_PERMISSION_MODE", "bypass")
+        assert settings == {"mode":{"bypass":"bypassPermissions", "accept-edits":"acceptEdits"}.get(mode, mode),
+                            "model":"neon", "thought_level":"xhigh"}
         assert params["sessionId"] == "fixture-session-id"
         text = params["prompt"][0]["text"]
+        assert params["prompt"] == [{"type":"text","text":text}, {"type":"image","data":"AQ==","mimeType":"image/png"},
+                                    {"type":"text","text":"next"}, {"type":"image","data":"Ag==","mimeType":"image/jpeg"}]
         with Path(sys.argv[1]).open("a") as stream:
             print(text, file=stream)
         print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
@@ -447,11 +360,20 @@ for line in sys.stdin:
             1,
             PromptRequest {
                 message: prompt.into(),
-                images: vec![],
+                images: vec![pa_agent::types::ImageContent {
+                    data: "AQ==".into(),
+                    mime_type: "image/png".into(),
+                }],
                 source: "test".into(),
                 agent_message_id: None,
                 custom_message: None,
-                batch: vec![],
+                batch: vec![crate::engine::PromptBatchRow {
+                    text: "next".into(),
+                    images: vec![pa_agent::types::ImageContent {
+                        data: "Ag==".into(),
+                        mime_type: "image/jpeg".into(),
+                    }],
+                }],
             },
             &|| false,
             &mut |event| {
@@ -473,13 +395,20 @@ for line in sys.stdin:
         );
     };
     let engine = || {
-        let engine = AcpEngine::with_command(
-            "fixture/default".into(),
-            Ok(vec![
-                adapter.to_str().unwrap().to_string(),
-                receipts.to_str().unwrap().to_string(),
-            ]),
+        let engine = AcpEngine::with_resolution(
+            "fixture/neon".into(),
+            Ok((
+                vec![
+                    adapter.to_str().unwrap().to_string(),
+                    receipts.to_str().unwrap().to_string(),
+                ],
+                Some("neon".into()),
+            )),
         );
+        engine.configure_create_model(EngineModelSelection {
+            thinking: Some(ModelThinkingLevel::Max),
+            ..Default::default()
+        });
         engine.set_session_file(file.clone());
         engine
     };
@@ -539,6 +468,36 @@ fn engine_reports_end_turn_without_assistant_text_as_error() {
     );
     engine.set_session_file(temp.path().join("prime.jsonl"));
 
+    let request = |text: &str| PromptRequest {
+        message: text.into(),
+        images: vec![],
+        source: "test".into(),
+        agent_message_id: None,
+        custom_message: None,
+        batch: vec![],
+    };
+    let mut events = Vec::new();
+    engine.run_prompt(0, request("blocked with answer"), &|| false, &mut |event| {
+        events.push(event);
+        true
+    });
+    assert!(events.iter().any(|event| matches!(event, EngineEvent::ToolExecutionStart {args, ..} if args == &json!({"title":"execute"}))));
+    assert!(events.iter().any(|event| matches!(event, EngineEvent::ToolExecutionEnd {result, ..} if result == &json!({"content":[{"type":"text","text":"completed fixture"}]}))));
+    assert!(events.iter().any(|event| matches!(event, EngineEvent::AssistantMessage(message) if message.pointer("/content/0/text") == Some(&json!("partial answer\n\n[Blocked by ACP permission: \"First tool\", \"Second tool\"]")))));
+    let mut with_image = request("must not dispatch");
+    with_image.images.push(pa_agent::types::ImageContent {
+        data: "AQ==".into(),
+        mime_type: "image/png".into(),
+    });
+    events.clear();
+    engine.run_prompt(0, with_image, &|| false, &mut |event| {
+        events.push(event);
+        true
+    });
+    assert!(
+        matches!(events.last(), Some(EngineEvent::Done(Err(error))) if error.contains("does not support image prompts"))
+    );
+
     for (prompt, detail) in [
         (
             "declined",
@@ -551,22 +510,10 @@ fn engine_reports_end_turn_without_assistant_text_as_error() {
     ] {
         let expected = format!("ACP agent ended the turn without returning assistant text{detail}");
         let mut events = Vec::new();
-        engine.run_prompt(
-            1,
-            PromptRequest {
-                message: prompt.into(),
-                images: vec![],
-                source: "test".into(),
-                agent_message_id: None,
-                custom_message: None,
-                batch: vec![],
-            },
-            &|| false,
-            &mut |event| {
-                events.push(event);
-                true
-            },
-        );
+        engine.run_prompt(1, request(prompt), &|| false, &mut |event| {
+            events.push(event);
+            true
+        });
         assert!(
             matches!(
                 events.as_slice(),
@@ -578,6 +525,29 @@ fn engine_reports_end_turn_without_assistant_text_as_error() {
             "{prompt}: {events:?}"
         );
     }
+}
+
+#[test]
+fn permission_mode_negotiates_only_advertised_ids() {
+    let state = json!({"modes":{"availableModes":[{"id":"auto"},{"id":"bypassPermissions"},{"id":"acceptEdits"}]}});
+    assert_eq!(
+        negotiated_mode(PermissionMode::Bypass, &state).unwrap(),
+        Some("bypassPermissions")
+    );
+    assert_eq!(
+        negotiated_mode(PermissionMode::AcceptEdits, &state).unwrap(),
+        Some("acceptEdits")
+    );
+    assert!(negotiated_mode(PermissionMode::Default, &state).is_err());
+    let agy = json!({"modes":{"availableModes":[{"id":"auto"}]}});
+    assert_eq!(
+        negotiated_mode(PermissionMode::Bypass, &agy).unwrap(),
+        Some("auto")
+    );
+    assert_eq!(
+        negotiated_mode(PermissionMode::Auto, &Value::Null).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -602,7 +572,7 @@ fn commands_validate_routes_and_preserve_argv() {
         ]
     );
     for invalid in [
-        r#"[]"#,
+        "[]",
         r#"{"agy/default":[]}"#,
         r#"{"agy/default":["agy"]}"#,
         r#"{"agy//default":["/absolute/agy"]}"#,
@@ -610,4 +580,52 @@ fn commands_validate_routes_and_preserve_argv() {
     ] {
         assert!(parse_commands(invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn claude_adapter_receives_project_local_setting_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("acp-claude.py");
+    std::fs::write(&script, ACP_FIXTURE).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let session_file = dir.path().join("child.jsonl");
+    let make_engine = || {
+        let engine = AcpEngine::with_command(
+            "claude".into(),
+            Ok(vec![
+                script.to_string_lossy().into_owned(),
+                "arg with spaces".into(),
+                "$(literal)".into(),
+                "claude".into(),
+            ]),
+        );
+        engine.set_session_file(session_file.clone());
+        engine
+    };
+    let make_req = |text: &str| PromptRequest {
+        message: text.into(),
+        images: vec![],
+        source: "test".into(),
+        agent_message_id: None,
+        custom_message: None,
+        batch: vec![],
+    };
+    let mut first = Vec::new();
+    make_engine().run_prompt(1, make_req("first"), &|| false, &mut |event| {
+        first.push(event);
+        true
+    });
+    assert!(
+        matches!(first.last(), Some(EngineEvent::Done(Ok(())))),
+        "{first:?}"
+    );
+    let mut resumed = Vec::new();
+    make_engine().run_prompt(2, make_req("second"), &|| false, &mut |event| {
+        resumed.push(event);
+        true
+    });
+    assert!(
+        matches!(resumed.last(), Some(EngineEvent::Done(Ok(())))),
+        "{resumed:?}"
+    );
 }

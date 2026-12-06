@@ -1,1 +1,1 @@
-- Let daemon-backed Prime sessions delegate to configured native ACP agents with the regular subagent roster, messaging, and collect commands. Antigravity children can message or ask their Prime parent without a separate opt-in.
+- Delegate to local Antigravity and Claude Code agents with `acp/agy` or `acp/claude`. Native children can message their Prime family and reply to ordinary follow-ups in the parent inbox.

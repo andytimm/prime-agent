@@ -153,12 +153,12 @@ fn create_session_launch_env(
 
 impl RlmSubagentHost for SupervisorChildSessions {
     fn external_models(&self) -> Vec<pa_core::kernel::rlm_runtime::RlmModelInfo> {
-        crate::acp_child::configured_commands()
+        crate::acp_child::config::catalogue()
             .unwrap_or_default()
-            .into_keys()
-            .map(|id| pa_core::kernel::rlm_runtime::RlmModelInfo {
+            .into_iter()
+            .map(|(id, name)| pa_core::kernel::rlm_runtime::RlmModelInfo {
                 provider: "acp".to_string(),
-                name: format!("ACP: {id}"),
+                name,
                 id,
             })
             .collect()
@@ -260,10 +260,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     if request.kind != RlmSpawnKind::Subagent || request.factory.is_some() {
                         bail!("ACP routes are only available for ordinary rlm.spawn subagents");
                     }
-                    if request.thinking.is_some() {
-                        bail!("Configure thinking in the ACP agent, not in rlm.spawn");
-                    }
-                    None
+                    request.thinking.as_deref()
                 } else {
                     assert_thinking_supported(&this.agent_dir, request.thinking.as_deref(), &model)?;
                     request.thinking.as_deref().or(identity.thinking.as_deref())

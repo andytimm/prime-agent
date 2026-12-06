@@ -1108,7 +1108,6 @@ pub(super) fn final_turn_error_from_file(session_file: &str) -> Option<String> {
 fn child_busy_flags(state: &Value) -> bool {
     let flag = |name: &str| state.get(name).and_then(Value::as_bool).unwrap_or(false);
     flag("isStreaming")
-        || flag("waitingForParent")
         || flag("hasRunningSubagents")
         || state
             .get("sessionActions")
