@@ -10,7 +10,7 @@ A fork to run [Claude Code](https://github.com/agentclientprotocol/claude-agent-
 
 - **Functions as regular Prime subagents**: `claude` and `agy` operate like regular Prime subagents, including messaging peers, stepping down into subagent sessions, and minimal design hints for agent type.
 - **Native Subscription Use**: Each adapter runs with its regular runtime, tools, and caching—a compliant pattern for Google and Anthropic subscription usage.
-- **ACP-based**: Built directly on the Agent Client Protocol instead of brittle CLI scraping or wrapper skills, so model selectors pass straight through and other ACP agents fit the same surface. See [`docs/acp-subagents.md`](docs/acp-subagents.md) for details.
+- **ACP-based**: Built directly on the Agent Client Protocol instead of CLI scraping or wrapper skills. Model selectors work cleanly, and other ACP agents can reuse the same structure. See [`docs/acp-subagents.md`](docs/acp-subagents.md) for details.
 
 ```bash
 cargo install --git https://github.com/andytimm/prime-agent --branch feat/native-acp-subagents pa-cli
