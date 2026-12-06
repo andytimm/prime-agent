@@ -637,10 +637,20 @@ fn wait_until<T>(deadline: Duration, mut probe: impl FnMut() -> Option<T>) -> T 
     }
 }
 
-#[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path, kernel_venv: &Path) -> Daemon {
+    spawn_daemon_with(socket, agent_dir, kernel_venv, |_| {})
+}
+
+#[allow(clippy::zombie_processes)]
+fn spawn_daemon_with(
+    socket: &Path,
+    agent_dir: &Path,
+    kernel_venv: &Path,
+    configure: impl FnOnce(&mut Command),
+) -> Daemon {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
     let mut command = Command::new(env!("CARGO_BIN_EXE_pa-daemon"));
+    configure(&mut command);
     command
         .arg("supervisor")
         .arg("--socket")
@@ -1380,6 +1390,224 @@ fn agent_messages_route_into_the_inbox_and_targeted_reads_pull_them_back() {
     );
     drop(client);
     drop(supervisor);
+}
+
+#[test]
+fn acp_session_mcp_delivers_one_authentic_parent_inbox_message() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    exercise_acp_parent_mcp(&NEXT, AcpFixture::Message);
+}
+
+#[test]
+fn acp_ask_queues_an_early_parent_reply_and_resumes_exactly_once() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    exercise_acp_parent_mcp(&NEXT, AcpFixture::Ask);
+}
+
+#[test]
+fn acp_reply_wire_crash_is_visible_and_not_replayed() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    exercise_acp_parent_mcp(&NEXT, AcpFixture::CrashAtReply);
+}
+
+#[test]
+fn acp_stop_wins_after_the_reply_reaches_the_adapter() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    exercise_acp_parent_mcp(&NEXT, AcpFixture::StopAtReply);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcpFixture {
+    Message,
+    Ask,
+    CrashAtReply,
+    StopAtReply,
+}
+
+fn exercise_acp_parent_mcp(next: &'static AtomicUsize, scenario: AcpFixture) {
+    let ask = scenario != AcpFixture::Message;
+    let root = tempfile::Builder::new()
+        .prefix("prime-mcp-test-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let dir = root.path();
+    let agent_dir = dir.join("agent");
+    let sessions = agent_dir.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let socket = dir.join("daemon.sock");
+    let fixture = dir.join("fake-acp.py");
+    std::fs::write(&fixture, include_str!("fixtures/acp_parent_message.py")).unwrap();
+    match scenario {
+        AcpFixture::CrashAtReply => std::fs::write(dir.join("crash-at-reply"), "").unwrap(),
+        AcpFixture::StopAtReply => std::fs::write(dir.join("stop-at-reply"), "").unwrap(),
+        AcpFixture::Message | AcpFixture::Ask => {}
+    }
+    let url = spawn_mock_with(
+        next,
+        if ask {
+            acp_ask_script
+        } else {
+            |request| {
+                if request == 0 {
+                    vec![
+                        chunk(
+                            &json!({"role":"assistant", "tool_calls":[{
+                                "index":0, "id":"spawn-acp", "type":"function", "function":python_cell(
+                                    "from rlm import spawn\nh = await spawn('Send the fixture message', name='mcp-bridge-child', model='acp/fixture/default')\nprint(h.rlm_child_id)"
+                                )
+                            }]}),
+                            None,
+                        ),
+                        chunk(&json!({}), Some("tool_calls")),
+                    ]
+                } else {
+                    vec![
+                        chunk(&json!({"role":"assistant","content":"ack"}), None),
+                        chunk(&json!({}), Some("stop")),
+                    ]
+                }
+            }
+        },
+        RequestBodies::default(),
+    );
+    std::fs::write(
+        agent_dir.join("models.json"),
+        json!({"providers":{"prime-inference":{
+            "api":"openai-completions", "baseUrl":url, "apiKey":"sk-inbox",
+            "models":[{"id":"mock-1","name":"Mock 1","contextWindow":128_000,"maxTokens":4096}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let _supervisor = spawn_daemon_with(&socket, &agent_dir, &dir.join("kernel-venv"), |command| {
+        command.env(
+            "PRIME_AGENT_ACP_COMMANDS",
+            json!({"fixture/default":["/usr/bin/env", "python3", fixture]}).to_string(),
+        );
+    });
+    let mut client = Client::connect(&socket);
+    let created = client.request(
+        "create",
+        &json!({"type":"create", "name":"mcp-bridge-parent", "config":{
+            "cwd":dir, "sessionDir":sessions, "provider":"prime-inference", "model":"mock-1"
+        }}),
+    );
+    assert_eq!(created["success"], true, "{created}");
+    let id = created["data"]["id"]
+        .as_str()
+        .or_else(|| created["data"]["activeSessionId"].as_str())
+        .unwrap();
+    let turn = client.request("prompt", &json!({"type":"prompt_and_wait", "activeSessionId":id, "message":"spawn the bridge fixture"}));
+    assert_eq!(turn["success"], true, "{turn}");
+    let receipt: Value = wait_until(Duration::from_secs(30), || {
+        let raw = std::fs::read(dir.join("reaped-helper-receipt")).ok()?;
+        serde_json::from_slice(&raw).ok()
+    });
+    let journal = std::fs::read_to_string(inbox_journal_path(&sessions).unwrap()).unwrap();
+    assert_eq!(
+        journal.matches("REAL_ACP_MCP_PARENT_INBOX_MARKER").count(),
+        1,
+        "{journal}"
+    );
+    assert!(!journal.contains("FORGED_MCP_BODY"), "{journal}");
+    let entry = journal
+        .lines()
+        .find(|line| line.contains("REAL_ACP_MCP_PARENT_INBOX_MARKER"))
+        .unwrap();
+    assert!(
+        entry.contains("\"class\":\"agent-message\"")
+            && entry.contains("\"sender\":\"mcp-bridge-child\"")
+            && entry.contains(receipt["id"].as_str().unwrap()),
+        "{entry}"
+    );
+    if scenario == AcpFixture::StopAtReply {
+        let child = std::fs::read_to_string(dir.join("child-id")).unwrap();
+        wait_until(Duration::from_secs(15), || {
+            // The adapter writes this after reading the complete prompt frame.
+            dir.join("resume-log").exists().then_some(())
+        });
+        let stop = client.request("stop", &json!({"type":"abort", "activeSessionId":child}));
+        assert_eq!(stop["success"], true, "{stop}");
+        wait_until(Duration::from_secs(15), || {
+            dir.join("cancel-observed").exists().then_some(())
+        });
+        let state = wait_until(Duration::from_secs(15), || {
+            let state = client.request(
+                "state",
+                &json!({"type":"get_state", "activeSessionId":child}),
+            );
+            (state["data"]["isStreaming"] == false).then_some(state)
+        });
+        assert_ne!(state["data"]["waitingForParent"], true, "{state}");
+        assert!(!client.transcript(&child).contains("E2E_CHILD_FINAL"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("resume-log")).unwrap(),
+            "prompt\n"
+        );
+    } else if scenario == AcpFixture::CrashAtReply {
+        let child = std::fs::read_to_string(dir.join("child-id")).unwrap();
+        let _: String = wait_until(Duration::from_secs(20), || {
+            // Route only after the replacement's create replay, which publishes
+            // the uncertainty row before it can run any queued work.
+            let messages = client.transcript(&child);
+            messages
+                .contains("ACP delivery is uncertain")
+                .then_some(messages)
+        });
+        let turn = client.request("prompt", &json!({"type":"prompt_and_wait", "activeSessionId":child, "message":"explicit recovery check"}));
+        assert_eq!(turn["success"], true, "{turn}");
+        assert!(client.transcript(&child).contains("E2E_RECOVERED"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("resume-log")).unwrap(),
+            "prompt\n"
+        );
+    } else if ask {
+        let _ = wait_until(Duration::from_secs(30), || {
+            let messages = client.transcript(id);
+            (messages.contains("E2E_CHILD_FINAL")).then_some(messages)
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.join("resume-log")).unwrap(),
+            "prompt\n"
+        );
+        let journal = std::fs::read_to_string(inbox_journal_path(&sessions).unwrap()).unwrap();
+        assert!(!journal.contains("EXTRA_QUESTION"), "{journal}");
+    }
+    client.request("kill", &json!({"type":"kill", "activeSessionId":id}));
+}
+
+fn acp_ask_script(request: usize) -> Vec<String> {
+    if request != 0 {
+        return vec![
+            chunk(&json!({"role":"assistant","content":"ack"}), None),
+            chunk(&json!({}), Some("stop")),
+        ];
+    }
+    vec![
+        chunk(
+            &json!({"role":"assistant", "tool_calls":[{
+                "index":0, "id":"spawn-acp", "type":"function", "function":python_cell(r#"
+from pathlib import Path
+import asyncio, json, time
+h = await rlm.spawn('Ask the fixture question', name='mcp-bridge-child', model='acp/fixture/default')
+await rlm.collect(h, timeout_ms=50)
+p = Path('reaped-helper-receipt')
+deadline = time.monotonic() + 20
+while not p.exists():
+    assert time.monotonic() < deadline, 'ACP fixture never asked'
+    await asyncio.sleep(0.01)
+ask_id = json.loads(p.read_text())['askId']
+for _ in range(2):
+    delivered = await agent_message.send(f'[prime-parent-reply {ask_id}]\nE2E_PARENT_ANSWER', receiver_role='child', receiver_name=h.name)
+    assert delivered['deliveryStatus'] == 'queued', delivered
+Path('child-id').write_text((await rlm.list_subagents())[0].active_session_id)
+Path('parent-replied').touch()
+"#)
+            }]}),
+            None,
+        ),
+        chunk(&json!({}), Some("tool_calls")),
+    ]
 }
 
 /// The child-lifecycle script: the parent spawns a worker through the

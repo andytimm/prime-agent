@@ -132,11 +132,11 @@ impl TreeNavigation {
     /// abandoned branch first (TS `_navigateTree`). A tree move is NOT a runtime replacement:
     /// the kernel stays warm (`fork` is the only teardown flow).
     pub(crate) async fn navigate_tree(&self, payload: &Value) -> DaemonResponse {
-        if self.engine.model_identity().0.as_deref() == Some("petal") {
+        if self.engine.model_identity().0.as_deref() == Some("acp") {
             return response_failure(
                 None,
                 "navigate_tree",
-                "Petal owns this conversation tree",
+                "ACP owns this conversation tree",
                 None,
             );
         }
@@ -343,11 +343,11 @@ impl TreeNavigation {
         &self,
         payload: &Value,
     ) -> Result<(SessionFile, Option<String>), DaemonResponse> {
-        if self.engine.model_identity().0.as_deref() == Some("petal") {
+        if self.engine.model_identity().0.as_deref() == Some("acp") {
             return Err(response_failure(
                 None,
                 "fork",
-                "Petal owns this conversation tree",
+                "ACP owns this conversation tree",
                 None,
             ));
         }

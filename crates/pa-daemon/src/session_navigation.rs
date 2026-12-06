@@ -171,10 +171,10 @@ impl SessionNavigation {
             .get("sessionPath")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let binding = crate::petal::read_binding(std::path::Path::new(session_path))
+        let binding = crate::acp_child::read_binding(std::path::Path::new(session_path))
             .map_err(|error| response_failure(None, "switch_session", &error.to_string(), None))?;
         if binding.is_some() {
-            return Err(response_failure(None, "switch_session", "Open this Petal child from Agents or with --resume, not by replacing a native session", None));
+            return Err(response_failure(None, "switch_session", "Open this ACP child from Agents or with --resume, not by replacing a native session", None));
         }
         let cwd_override = payload
             .get("cwdOverride")
@@ -386,8 +386,13 @@ impl Worker {
 
     /// `new_session`.
     pub(crate) async fn handle_new_session(&self, payload: &Value) -> DaemonResponse {
-        if self.engine.model_identity().0.as_deref() == Some("petal") {
-            return response_failure(None, "new_session", "A Petal child cannot replace its session; open or spawn a separate session instead", None);
+        if self.engine.model_identity().0.as_deref() == Some("acp") {
+            return response_failure(
+                None,
+                "new_session",
+                "A ACP child cannot replace its session; open or spawn a separate session instead",
+                None,
+            );
         }
         if let Err(response) = self.require_created("new_session") {
             return response;
@@ -398,8 +403,13 @@ impl Worker {
 
     /// `switch_session`.
     pub(crate) async fn handle_switch_session(&self, payload: &Value) -> DaemonResponse {
-        if self.engine.model_identity().0.as_deref() == Some("petal") {
-            return response_failure(None, "switch_session", "A Petal child cannot replace its session; open or spawn a separate session instead", None);
+        if self.engine.model_identity().0.as_deref() == Some("acp") {
+            return response_failure(
+                None,
+                "switch_session",
+                "A ACP child cannot replace its session; open or spawn a separate session instead",
+                None,
+            );
         }
         if let Err(response) = self.require_created("switch_session") {
             return response;
@@ -430,8 +440,13 @@ impl Worker {
 
     /// `import_jsonl`.
     pub(crate) async fn handle_import_jsonl(&self, payload: &Value) -> DaemonResponse {
-        if self.engine.model_identity().0.as_deref() == Some("petal") {
-            return response_failure(None, "import_jsonl", "A Petal child cannot replace its session; open or spawn a separate session instead", None);
+        if self.engine.model_identity().0.as_deref() == Some("acp") {
+            return response_failure(
+                None,
+                "import_jsonl",
+                "A ACP child cannot replace its session; open or spawn a separate session instead",
+                None,
+            );
         }
         if let Err(response) = self.require_created("import_jsonl") {
             return response;

@@ -118,7 +118,7 @@ impl SupervisorChildSessionsInner {
         if let Some(script) = identity
             .child_script
             .as_ref()
-            .filter(|_| !model.starts_with("petal/"))
+            .filter(|_| !model.starts_with("acp/"))
         {
             config["script"] = json!(script);
             // The scripted engine rides the identity down the recursion (TS
@@ -802,10 +802,21 @@ impl SupervisorChildSessionsInner {
                     now_ms(),
                 )
             } else {
-                let notice = RlmChildTerminalNotice::CompletedWithoutReply {
-                    child_id: record.rlm_child_id.clone(),
-                    session_name: record.session_name.clone(),
-                    last_assistant_text_preview: record.answer_preview.clone(),
+                let notice = match (record.run.verdict(), record.answer_preview.as_ref()) {
+                    (Some(RunVerdict::Done), Some(answer_preview))
+                        if record.model.starts_with("acp/") =>
+                    {
+                        RlmChildTerminalNotice::CompletedWithAnswer {
+                            child_id: record.rlm_child_id.clone(),
+                            session_name: record.session_name.clone(),
+                            answer_preview: answer_preview.clone(),
+                        }
+                    }
+                    _ => RlmChildTerminalNotice::CompletedWithoutReply {
+                        child_id: record.rlm_child_id.clone(),
+                        session_name: record.session_name.clone(),
+                        last_assistant_text_preview: record.answer_preview.clone(),
+                    },
                 };
                 create_rlm_child_terminal_notice(&notice, now_ms())
             }
@@ -1097,6 +1108,7 @@ pub(super) fn final_turn_error_from_file(session_file: &str) -> Option<String> {
 fn child_busy_flags(state: &Value) -> bool {
     let flag = |name: &str| state.get(name).and_then(Value::as_bool).unwrap_or(false);
     flag("isStreaming")
+        || flag("waitingForParent")
         || flag("hasRunningSubagents")
         || state
             .get("sessionActions")

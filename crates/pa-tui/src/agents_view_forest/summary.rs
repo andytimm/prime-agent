@@ -24,6 +24,12 @@ pub(crate) fn session_model(summary: &Value) -> String {
     }) else {
         return "-".to_string();
     };
+    if summary.pointer("/model/provider").and_then(Value::as_str) == Some("acp") {
+        return format!("acp/{id}");
+    }
+    if id.starts_with("acp/") {
+        return id.to_string();
+    }
     let bare = id.rsplit('/').next().unwrap_or(id).to_string();
     match get_str(summary, "thinkingLevel") {
         Some(level) if level != "off" => format!("{bare}:{level}"),

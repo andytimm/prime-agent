@@ -153,6 +153,10 @@ fn session_model_reads_every_wire_shape() {
         "thinkingLevel": "high",
     });
     assert_eq!(session_model(&seeded), "glm-5.3-fast:high");
+    let acp = json!({"model": {"provider": "acp", "modelId": "claude/default"}});
+    assert_eq!(session_model(&acp), "acp/claude/default");
+    let acp_live = json!({"model": {"provider": "acp", "id": "agy/default"}});
+    assert_eq!(session_model(&acp_live), "acp/agy/default");
     // "off" reads as noise: the bare model id, no suffix.
     let off = json!({
         "model": {"id": "internal/glm-5.3-fast"},

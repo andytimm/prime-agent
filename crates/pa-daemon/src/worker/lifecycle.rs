@@ -108,7 +108,7 @@ impl Worker {
         self.await_session_work_settled().await;
         // A daemon-wide shutdown that interrupted a running turn queues the
         // continuation prompt so the next boot resumes the turn.
-        let continue_turn = daemon_wide && interrupted_turn && {
+        let continue_turn = daemon_wide && interrupted_turn && !self.engine.is_acp_child() && {
             let mut core = self.core.lock().unwrap();
             let still_interrupted = !core.turn_cancelled && !core.turn_completed;
             if still_interrupted {
@@ -716,7 +716,10 @@ impl Worker {
             let detached = self.pending_detached_completions();
             {
                 let core = self.core.lock().unwrap();
-                if detached + queued_completion_deliveries(&core) == 0 && self.is_idle(&core) {
+                if detached + queued_completion_deliveries(&core) == 0
+                    && !self.engine.waiting_for_parent()
+                    && self.is_idle(&core)
+                {
                     return;
                 }
             }

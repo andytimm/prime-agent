@@ -59,7 +59,7 @@ The Windows installer downloads the latest stable Windows x64 build and verifies
 Prime Agent combines a persistent Python control environment with durable harness state, so useful working context and reusable operating patterns can outlive a single chat window.
 
 - **Everything is programmatic:** a persistent Python REPL is the built-in model tool; file operations, shell commands, tool use, subagents, and context management happen through code.
-- **Subagents are built in:** `rlm.spawn(...)` spawns real child agents for parallel or background work and returns their results programmatically.
+- **Subagents are built in:** `rlm.spawn(...)` starts a named child and returns its handle. Children can send an explicit handoff with `agent_message.send(...)`; the parent can use `rlm.collect(...)` to retrieve the child’s final answer.
 - **The harness can improve:** `/refine` reviews the current trajectory and can apply small, evidence-backed updates to supplemental harness state. It never rewrites the immutable base system prompt, and recorded snapshots support rollback.
 - **Skills can be executable:** Python skills in your user configuration are imported into the kernel; repository skills provide Markdown instructions without automatic code execution.
 - **Sessions run in the background:** daemon-backed agents keep running when the terminal disconnects and can be reattached later.
@@ -112,9 +112,9 @@ Prime Agent is built for long-running work, especially for evaluations in resear
 - **Persistent goals:** `/goal` keeps an objective and its progress active across turns until it is completed, paused, or cleared.
 - **Bounded autonomous mode:** `/autonomous` continues within configured turn, token, and time budgets and can run user-defined quality gates. A passed gate checks only what that gate verifies; reaching a limit does not imply task success.
 
-## External subagents via Petal
+## Native ACP subagents
 
-This fork can use configured [Petal routes as ordinary Prime subagents](docs/petal-subagents.md) in daemon-backed sessions.
+This fork can run [native ACP agents as named Prime subagents](docs/acp-subagents.md) in daemon-backed sessions.
 
 ## Contributing
 

@@ -1,1 +1,0 @@
-- Let daemon-backed Prime sessions delegate to configured Petal routes with the regular subagent roster, messaging, and collect commands.

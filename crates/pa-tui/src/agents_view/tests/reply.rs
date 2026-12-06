@@ -145,7 +145,7 @@ fn enter_submits_the_reply_and_the_outcomes_land() {
             summary: parent_summary("p"),
             text: "foo\nbar".to_string(),
             behavior: None,
-            resume_config: serde_json::json!({}),
+            resume_config: serde_json::json!({"preferSavedModel": true}),
             cwd_notice: None,
         },
         "the live send dispatches against the current summary"

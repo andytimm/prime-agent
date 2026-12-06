@@ -24,6 +24,9 @@ pub(crate) use summary::emit_action_update_fresh;
 mod inbox_router;
 mod queue;
 
+#[cfg(unix)]
+#[doc(hidden)]
+pub use crate::acp_child::parent_bridge::maybe_run_parent_mcp;
 pub(crate) use queue::admit_inbox_notice_locked;
 pub use queue::Lane;
 pub use queue::QueuePriority;
@@ -441,11 +444,15 @@ impl Worker {
         let (engine, agent_engine): (
             std::sync::Arc<dyn SessionEngine>,
             Option<std::sync::Arc<crate::agent_engine::AgentSessionEngine>>,
-        ) = if let Ok(route) = std::env::var(crate::petal::ROUTE_ENV) {
-            (
-                std::sync::Arc::new(crate::petal::PetalEngine::new(route)),
-                None,
-            )
+        ) = if let Ok(route) = std::env::var(crate::acp_child::ROUTE_ENV) {
+            let engine = crate::acp_child::AcpEngine::new(route);
+            #[cfg(unix)]
+            let engine = engine.with_parent_sender(
+                Arc::clone(&roster_link),
+                config.active_session_id.clone(),
+                worker_token.clone(),
+            );
+            (Arc::new(engine), None)
         } else if decision_child {
             // The Decision API child runs the decision engine; every other
             // session (scripted or not) runs the agent engine family.

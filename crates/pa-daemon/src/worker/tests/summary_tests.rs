@@ -9,6 +9,7 @@ fn inputs() -> SummaryInputs {
         bash_running: false,
         quota_parked: false,
         subagents_running: false,
+        waiting_for_parent: false,
         progress_note: None,
     }
 }
@@ -130,6 +131,38 @@ fn summary_lifecycle_is_message_based() {
     let with_message = SessionCore::test_core(Some(session), "/tmp".to_string());
     assert_eq!(session_summary(&with_message, inputs()).lifecycle, "live");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn yielded_child_keeps_a_running_roster_entry_until_its_parent_wait_clears() {
+    use pa_types::daemon::agent_roster::{classify_summary_value, AgentRosterStatus};
+
+    let mut core = SessionCore::test_core(None, "/tmp".to_string());
+    core.runtime_kind = "subagent".to_string();
+    let wire_summary = |waiting_for_parent| {
+        serde_json::to_value(session_summary(
+            &core,
+            SummaryInputs {
+                waiting_for_parent,
+                ..inputs()
+            },
+        ))
+        .unwrap()
+    };
+    let waiting = wire_summary(true);
+    assert_eq!(waiting["activity"], "idle");
+    assert_eq!(waiting["isSessionActive"], false);
+    assert_eq!(waiting["waitingForParent"], true);
+    assert_eq!(
+        classify_summary_value(&waiting, /*queued_child*/ false),
+        AgentRosterStatus::Running
+    );
+    let cleared = wire_summary(false);
+    assert!(cleared.get("waitingForParent").is_none());
+    assert_eq!(
+        classify_summary_value(&cleared, /*queued_child*/ false),
+        AgentRosterStatus::Idle
+    );
 }
 
 /// A session whose own turn ended keeps reporting `working` while any of

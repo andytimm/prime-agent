@@ -100,7 +100,13 @@ impl SessionUi {
     /// Create a fresh session and rebind the view to it (the `/new` flow,
     /// shared with the `app.session.new` action).
     pub(super) async fn start_new_session(&mut self, view: &mut AgentView) -> Result<()> {
-        let id = create_session(&self.client, &self.create_options(), None).await?;
+        let id = create_session(
+            &self.client,
+            &self.create_options(),
+            None,
+            /*prefer_saved_model*/ false,
+        )
+        .await?;
         self.attach_session(&id, DockFold::Fresh).await?;
         // The tray's context usage rode the attach snapshot: the
         // rebuild copies it into the chrome without a stats round-trip.

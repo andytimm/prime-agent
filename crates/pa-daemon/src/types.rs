@@ -96,8 +96,10 @@ pub struct SessionSummary {
     pub modified: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_message: Option<String>,
-    /// The run's latest accepted `rlm.progress.note`, cleared at the run
-    /// boundaries so an idle row never carries one.
+    /// The child yielded its turn but still has an outstanding request to its parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_parent: Option<bool>,
+    /// The current run's progress note, including a yielded child's wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_note: Option<String>,
     /// The session's tool calls so far (TS `toolUseCount`, omitted when

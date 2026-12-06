@@ -374,10 +374,11 @@ impl Worker {
         let sender = payload.get("sender").cloned().unwrap_or(Value::Null);
         // A delivery from one of this session's RLM children counts as the
         // child's reply: the settle watcher withholds the no-reply notice.
+        // An ACP question is not the answer to the child's task.
         if let Some(child) = sender
             .get("activeSessionId")
             .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.is_empty() && !crate::acp_child::is_parent_question(message))
         {
             self.engine.mark_child_reply(child);
         }

@@ -757,6 +757,7 @@ mod tests {
         let mut session = SessionUi::open(
             client,
             &options,
+            /*prefer_saved_model*/ false,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,

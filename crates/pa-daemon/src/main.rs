@@ -6,6 +6,10 @@ use anyhow::{anyhow, Result};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(unix)]
+    if let Some(code) = pa_daemon::worker::maybe_run_parent_mcp() {
+        std::process::exit(code);
+    }
     // Same allocator cap as the prime-agent binary: large transient phases
     // (session loads, attach snapshots) must not leave per-arena high-water
     // pages resident.

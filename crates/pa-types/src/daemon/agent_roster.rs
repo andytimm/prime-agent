@@ -72,7 +72,14 @@ pub fn classify_summary_value(summary: &Value, queued_child: bool) -> AgentRoste
         .get("isSessionActive")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    classify_session_roster_status(resident, activity, session_active, queued_child)
+    // A yielded child has no active turn, but its outstanding task is still stoppable.
+    let waiting_for_parent = summary.get("waitingForParent").and_then(Value::as_bool) == Some(true);
+    classify_session_roster_status(
+        resident,
+        activity,
+        session_active || waiting_for_parent,
+        queued_child,
+    )
 }
 
 /// The roster agent id (TS `rosterAgentIdForSummary`): child ids are unique only per parent, so the

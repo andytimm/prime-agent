@@ -89,14 +89,9 @@ async fn resolve_child_model_allowlisted(
     .context("the allowlist load task join failed")?;
     let resolved = if let Some((selector, route)) = reference
         .filter(|_| surface == "spawn")
-        .and_then(|s| s.strip_prefix("petal/").map(|route| (s, route)))
+        .and_then(|s| s.strip_prefix("acp/").map(|route| (s, route)))
     {
-        if !pa_core::kernel::rlm_runtime::configured_petal_routes()
-            .iter()
-            .any(|r| r == route)
-        {
-            bail!("Petal route {route:?} is not enabled. Set PRIME_AGENT_PETAL_BIN and PRIME_AGENT_PETAL_ROUTES before launching Prime.");
-        }
+        crate::acp_child::command_for(route)?;
         crate::model_allowlist::assert_allowed(&allowlist, selector).map(|()| selector.to_string())
     } else {
         resolve_child_model(
@@ -158,11 +153,12 @@ fn create_session_launch_env(
 
 impl RlmSubagentHost for SupervisorChildSessions {
     fn external_models(&self) -> Vec<pa_core::kernel::rlm_runtime::RlmModelInfo> {
-        pa_core::kernel::rlm_runtime::configured_petal_routes()
-            .into_iter()
+        crate::acp_child::configured_commands()
+            .unwrap_or_default()
+            .into_keys()
             .map(|id| pa_core::kernel::rlm_runtime::RlmModelInfo {
-                provider: "petal".to_string(),
-                name: format!("Petal: {id}"),
+                provider: "acp".to_string(),
+                name: format!("ACP: {id}"),
                 id,
             })
             .collect()
@@ -260,12 +256,12 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         .await?
                     }
                 };
-                let thinking = if model.starts_with("petal/") {
+                let thinking = if model.starts_with("acp/") {
                     if request.kind != RlmSpawnKind::Subagent || request.factory.is_some() {
-                        bail!("Petal routes are only available for ordinary rlm.spawn subagents");
+                        bail!("ACP routes are only available for ordinary rlm.spawn subagents");
                     }
                     if request.thinking.is_some() {
-                        bail!("Configure thinking in Petal or its adapter, not in rlm.spawn");
+                        bail!("Configure thinking in the ACP agent, not in rlm.spawn");
                     }
                     None
                 } else {
@@ -362,7 +358,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
             // parent message and the model reads the
             // "[task from parent]" label.
             let prompt = request.prompt.as_str();
-            let kickoff_content = format!("[task from parent]\n\n{prompt}");
+            let kickoff_content = if model.starts_with("acp/") {
+                format!("You are {name}, an ACP child of a Prime Agent parent. Return your result as plain text in your final answer; Prime will pass it to your parent.\n\n[task from parent]\n\n{prompt}")
+            } else {
+                format!("[task from parent]\n\n{prompt}")
+            };
             let kickoff_row_id = format!(
                 "{}{child_id}",
                 pa_core::session_engine::agent_messaging::SPAWN_KICKOFF_ID_PREFIX

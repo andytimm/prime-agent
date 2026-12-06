@@ -18,6 +18,7 @@ impl SessionUi {
     pub(crate) async fn open(
         client: DaemonClient,
         options: &InteractiveOptions,
+        prefer_saved_model: bool,
         notes: mpsc::UnboundedSender<String>,
         compaction_abort_notes: mpsc::UnboundedSender<CompactionAbortNote>,
         prompt_notes: mpsc::UnboundedSender<PromptSubmitNote>,
@@ -31,9 +32,12 @@ impl SessionUi {
         page_notes: mpsc::UnboundedSender<TranscriptPageNote>,
     ) -> Result<SessionUi> {
         let active_session_id = match &options.session {
-            SessionSelection::New => create_session(&client, options, None).await?,
+            SessionSelection::New => {
+                create_session(&client, options, None, /*prefer_saved_model*/ false).await?
+            }
             SessionSelection::NewChild { rlm_depth, .. } => {
-                let id = create_session(&client, options, None).await?;
+                let id =
+                    create_session(&client, options, None, /*prefer_saved_model*/ false).await?;
                 // `tui agents new scoped`, fire-and-forget (the
                 // `subagents_view_opened` pattern): the open never waits on
                 // the telemetry flush.
@@ -47,7 +51,7 @@ impl SessionUi {
             }
             SessionSelection::Attach(id) => id.clone(),
             SessionSelection::Resume(_) => {
-                create_session(&client, options, Some(&options.session)).await?
+                create_session(&client, options, Some(&options.session), prefer_saved_model).await?
             }
         };
         // The single prompt-submit worker (see [`PromptOrder`]) lives with the orders channel: the
@@ -965,6 +969,7 @@ mod backfill_tests {
         let session = SessionUi::open(
             client,
             &options,
+            /*prefer_saved_model*/ false,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
@@ -1502,6 +1507,7 @@ mod backfill_tests {
         let mut session = SessionUi::open(
             client,
             &options,
+            /*prefer_saved_model*/ false,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,

@@ -543,6 +543,7 @@ impl AgentsViewMode {
     /// longer exists.
     fn resume_config(&self, summary: &Value) -> (Value, Option<String>) {
         let mut config = self.options.create_config.clone();
+        config["preferSavedModel"] = Value::Bool(true);
         let saved_cwd = summary
             .get("cwd")
             .and_then(Value::as_str)

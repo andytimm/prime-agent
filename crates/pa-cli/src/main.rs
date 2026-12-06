@@ -1,4 +1,8 @@
 fn main() {
+    #[cfg(unix)]
+    if let Some(code) = pa_daemon::worker::maybe_run_parent_mcp() {
+        std::process::exit(code);
+    }
     // Allocator tuning before any thread spawns: the session-load and
     // attach-snapshot phases are large transient bursts, and glibc's
     // per-thread arenas otherwise keep each burst's high-water pages

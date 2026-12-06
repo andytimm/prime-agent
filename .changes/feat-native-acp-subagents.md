@@ -1,0 +1,1 @@
+- Let daemon-backed Prime sessions delegate to configured native ACP agents with the regular subagent roster, messaging, and collect commands. Antigravity children can message or ask their Prime parent without a separate opt-in.

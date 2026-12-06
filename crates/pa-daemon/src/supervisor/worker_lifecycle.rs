@@ -195,13 +195,26 @@ impl Supervisor {
             .and_then(|config| config.get("sessionDir"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let script = config_object
+        let acp_binding = session_path
+            .as_deref()
+            .map(Path::new)
+            .map(crate::acp_child::read_binding)
+            .transpose()?
+            .flatten();
+        // Agents opens an existing session with launcher defaults, not new model overrides.
+        let prefer_saved_acp = acp_binding.is_some()
+            && config_object
+                .and_then(|config| config.get("preferSavedModel"))
+                .and_then(Value::as_bool)
+                == Some(true);
+        let model_config = config_object.filter(|_| !prefer_saved_acp);
+        let script = model_config
             .and_then(|config| config.get("script"))
             .and_then(Value::as_str)
             .map(str::to_string);
         // Explicit model selection from the create config: carried into the durable
         // create command so respawned workers resolve the same model and thinking level.
-        let requested_thinking = match config_object.and_then(|config| config.get("thinking")) {
+        let requested_thinking = match model_config.and_then(|config| config.get("thinking")) {
             None => None,
             Some(Value::String(level)) => match pa_ai::models::thinking_level_from_str(level) {
                 Some(level) => Some(level),
@@ -217,57 +230,59 @@ impl Supervisor {
                 ))
             }
         };
-        let petal_binding = session_path
-            .as_deref()
-            .map(Path::new)
-            .map(crate::petal::read_binding)
-            .transpose()?
-            .flatten();
         let mut model_selection = EngineModelSelection {
-            provider: config_object
+            provider: model_config
                 .and_then(|config| config.get("provider"))
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            model: config_object
+            model: model_config
                 .and_then(|config| config.get("model"))
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            api_key: config_object
+            api_key: model_config
                 .and_then(|config| config.get("apiKey"))
                 .and_then(Value::as_str)
                 .map(str::to_string),
             thinking: requested_thinking,
         };
-        if let Some(binding) = &petal_binding {
+        if let Some(binding) = &acp_binding {
             if model_selection
                 .provider
                 .as_deref()
-                .is_some_and(|p| p != "petal")
+                .is_some_and(|p| p != "acp")
                 || model_selection
                     .model
                     .as_deref()
                     .is_some_and(|m| m != binding.route)
             {
-                return Err(anyhow!(
-                    "A Petal child cannot reopen under a different model"
-                ));
+                return Err(anyhow!("A ACP child cannot reopen under a different model"));
             }
-            model_selection.provider = Some("petal".to_string());
+            model_selection.provider = Some("acp".to_string());
             model_selection.model = Some(binding.route.clone());
         }
-        if model_selection.provider.as_deref() == Some("petal")
-            && (model_selection.api_key.is_some()
+        if model_selection.provider.as_deref() == Some("acp") {
+            if model_selection.api_key.is_some()
+                || model_selection.thinking.is_some()
                 || script.is_some()
                 || *no_session == Some(true)
-                || (petal_binding.is_none()
-                    && runtime_metadata
-                        .as_ref()
-                        .and_then(|value| value.get("rlmChildId"))
-                        .is_none()))
-        {
-            return Err(anyhow!(
-                "Petal is only supported for durable rlm.spawn subagents"
-            ));
+                || (acp_binding.is_none()
+                    && (session_path
+                        .as_deref()
+                        .is_some_and(|path| Path::new(path).is_file())
+                        || runtime_metadata
+                            .as_ref()
+                            .and_then(|value| value.get("rlmChildId"))
+                            .is_none()))
+            {
+                return Err(anyhow!(
+                     "ACP is only supported for durable rlm.spawn subagents; reopening requires a saved ACP session binding"
+                 ));
+            }
+            let route = model_selection
+                .model
+                .as_deref()
+                .context("missing ACP route")?;
+            crate::acp_child::command_for(route)?;
         }
         if *no_session == Some(true) && session_path.is_some() {
             return Err(anyhow!(

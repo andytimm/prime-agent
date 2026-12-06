@@ -21,6 +21,12 @@ pub enum RlmChildTerminalNotice {
         session_name: String,
         reason: Option<String>,
     },
+    /// An external ACP child finished and returned its result as text.
+    CompletedWithAnswer {
+        child_id: String,
+        session_name: String,
+        answer_preview: String,
+    },
     /// The child finished its task without sending an agent message back.
     CompletedWithoutReply {
         child_id: String,
@@ -29,7 +35,7 @@ pub enum RlmChildTerminalNotice {
     },
 }
 
-/// The terminal-notice row: `[child-exited: cancelled|no-reply child:<name>]`
+/// The terminal-notice row: `[child-exited: cancelled|completed|no-reply child:<name>]`
 /// with the reason or the child's last assistant text as the body.
 #[must_use]
 pub fn create_rlm_child_terminal_notice(
@@ -55,6 +61,22 @@ pub fn create_rlm_child_terminal_notice(
                 "reason": reason,
             });
             (content, details)
+        }
+        RlmChildTerminalNotice::CompletedWithAnswer {
+            child_id,
+            session_name,
+            answer_preview,
+        } => {
+            let name = sanitize_message_header_value(session_name);
+            (
+                format!("[child-exited: completed child:{name}]\n\n{answer_preview}"),
+                json!({
+                    "kind": "completed",
+                    "childId": child_id,
+                    "sessionName": session_name,
+                    "lastAssistantTextPreview": answer_preview,
+                }),
+            )
         }
         RlmChildTerminalNotice::CompletedWithoutReply {
             child_id,

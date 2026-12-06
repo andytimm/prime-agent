@@ -447,6 +447,37 @@ impl Worker {
                 }
             }
         }
+        // The ACP pickup checkpoint removed the potentially executed turn
+        // from the lanes. On replacement, disclose rather than repeat it.
+        let interrupted_acp = self.engine.is_acp_child()
+            && self
+                .recovery
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|journal| {
+                    journal.latest_operation(&self.config.active_session_id)
+                        == Some(crate::acp_child::DELIVERY_OPERATION)
+                });
+        if interrupted_acp {
+            let row = json!({
+                "customType": "acp_delivery_uncertain",
+                "display": true,
+                "content": crate::acp_child::DELIVERY_UNCERTAIN,
+            });
+            if let Err(error) = store.persist_entry("custom_message", row).and_then(|_| {
+                std::fs::File::open(&store.path)?
+                    .sync_all()
+                    .map_err(Into::into)
+            }) {
+                return response_failure(
+                    None,
+                    "create",
+                    &format!("Could not record ACP recovery: {error:#}"),
+                    None,
+                );
+            }
+        }
         // Restore the persisted queue snapshot (crash/respawn recovery) from
         // the worker recovery journal.
         let (steering, follow_up, restored_suspended) = {

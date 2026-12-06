@@ -491,6 +491,7 @@ pub(super) async fn create_session(
     client: &DaemonClient,
     options: &InteractiveOptions,
     selection: Option<&SessionSelection>,
+    prefer_saved_model: bool,
 ) -> Result<String> {
     let session_path = match selection {
         Some(SessionSelection::Resume(path)) => Some(path.to_string_lossy().to_string()),
@@ -519,6 +520,10 @@ pub(super) async fn create_session(
         let env = pa_types::daemon::launch_env::collect_process_launch_env();
         (!env.is_empty()).then_some(env)
     };
+    let mut config = options.create_config();
+    if prefer_saved_model {
+        config["preferSavedModel"] = Value::Bool(true);
+    }
     let data = match client
         .request_ok(DaemonCommand::Create {
             id: None,
@@ -528,7 +533,7 @@ pub(super) async fn create_session(
             continue_recent: None,
             no_session: options.no_session.then_some(true),
             name: None,
-            config: Some(options.create_config()),
+            config: Some(config),
             telemetry_disabled: options.telemetry_disabled.filter(|disabled| *disabled),
             runtime_metadata: None,
             // TS `clientOwned: parsed.noSession`: only a noSession

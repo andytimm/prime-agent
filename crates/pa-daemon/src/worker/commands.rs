@@ -367,6 +367,12 @@ impl Worker {
         // The in-flight turn's fetch cancels now, not at its next
         // streamed event.
         self.engine.abort_in_flight_turn();
+        if self.engine.is_acp_child() {
+            self.checkpoint_queue(QueueCheckpoint::Settle {
+                operation: "acp_stop",
+            });
+        }
+        self.idle_notify.notify_waiters();
         // An idle withdrawal has no turn-end event to refresh the roster.
         self.push_roster_delta();
     }
@@ -733,6 +739,15 @@ impl Worker {
     }
 
     fn handle_abort_and_clear_queue(&self) -> DaemonResponse {
+        if self.engine.is_acp_child() {
+            self.request_abort();
+            let cleared = self.handle_clear_queue();
+            return if cleared.success {
+                response_success(None, "abort_and_clear_queue", cleared.data)
+            } else {
+                cleared
+            };
+        }
         let cleared = self.handle_clear_queue();
         if !cleared.success {
             return cleared;

@@ -218,6 +218,14 @@ pub(crate) fn parse_custom_message(value: Option<&Value>) -> Result<Option<Value
     if custom_type.is_none() {
         return Err(invalid.to_string());
     }
+    if custom_type == Some(AGENT_MESSAGE_SOURCE)
+        && value
+            .pointer("/details/message")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.starts_with(crate::acp_child::REPLY_PREFIX))
+    {
+        return Err("A tagged parent reply must be sent through agent messaging".to_string());
+    }
     Ok(Some(value.clone()))
 }
 
@@ -225,6 +233,8 @@ pub(crate) fn parse_custom_message(value: Option<&Value>) -> Result<Option<Value
 /// snapshot come from one locked read (no stale verdict).
 #[derive(Clone, Copy)]
 pub(crate) enum QueueCheckpoint {
+    /// Remove the picked delivery durably before ACP can act on it.
+    AcpDelivery,
     /// The lanes hold admitted live work: `busy = true`.
     Admitted { operation: &'static str },
     /// The verdict follows the lanes (`busy = lanes remain queued`); mutations
@@ -250,9 +260,23 @@ pub(crate) fn checkpoint_queue_recovery(
     core_lock: &std::sync::Mutex<SessionCore>,
     checkpoint: QueueCheckpoint,
 ) {
+    if let Err(error) = persist_queue_checkpoint(recovery, core_lock, checkpoint) {
+        eprintln!("pa-daemon: queue checkpoint failed: {error:#}");
+    }
+}
+
+pub(super) fn persist_queue_checkpoint(
+    recovery: &Mutex<Option<WorkerRecoveryJournal>>,
+    core_lock: &Mutex<SessionCore>,
+    checkpoint: QueueCheckpoint,
+) -> Result<()> {
     let mut guard = recovery.lock().unwrap();
     let Some(journal) = guard.as_mut() else {
-        return;
+        anyhow::ensure!(
+            !matches!(checkpoint, QueueCheckpoint::AcpDelivery),
+            "ACP delivery requires a writable worker recovery journal"
+        );
+        return Ok(());
     };
     // The lanes are read under the recovery lock (a microsecond core hold —
     // never across the journal's fsyncs): no persist interleaves this read.
@@ -272,7 +296,8 @@ pub(crate) fn checkpoint_queue_recovery(
             core.queued_input_suspended,
         )
     };
-    let (busy, operation) = match checkpoint {
+    let (busy, mut operation) = match checkpoint {
+        QueueCheckpoint::AcpDelivery => (true, crate::acp_child::DELIVERY_OPERATION),
         QueueCheckpoint::Admitted { operation } => (true, operation),
         // A settled verdict never comes from the lanes alone: a withdrawal landing
         // mid-turn must not flip the journal to idle while the turn still streams,
@@ -284,7 +309,15 @@ pub(crate) fn checkpoint_queue_recovery(
     };
     // The verdict never publishes over a snapshot that did not
     // persist: the pair rides ONE durable append.
-    let _ = journal.record_queue_checkpoint(
+    // Admissions and mutations while ACP is running update the pending
+    // lanes without losing the current delivery's recovery evidence.
+    if turn_in_flight
+        && journal.latest_operation(&active_session_id)
+            == Some(crate::acp_child::DELIVERY_OPERATION)
+    {
+        operation = crate::acp_child::DELIVERY_OPERATION;
+    }
+    journal.record_queue_checkpoint(
         &active_session_id,
         &session_id,
         session_file.as_deref(),
@@ -293,7 +326,7 @@ pub(crate) fn checkpoint_queue_recovery(
         &lanes.steering,
         &lanes.follow_up,
         suspended,
-    );
+    )
 }
 
 pub(crate) fn queue_lanes(core: &SessionCore) -> QueueLanes {

@@ -1,4 +1,6 @@
-//! The ACP v1 stdio client. Petal is the only subprocess Prime launches.
+//! The ACP v1 stdio client.
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -15,6 +17,11 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
 
+pub(super) enum PromptEvent<'a> {
+    Update(&'a Value),
+    PermissionDeclined(&'a Value),
+}
+
 pub(super) struct Connection {
     child: Child,
     input: Option<ChildStdin>,
@@ -23,30 +30,22 @@ pub(super) struct Connection {
     // never discards bytes before we drain the cancelled prompt response.
     frame: Vec<u8>,
     id: u64,
+    #[cfg(unix)]
+    pub(super) parent_permission: Option<super::parent_bridge::ParentPermission>,
 }
 
 impl Connection {
-    pub(super) fn start(
-        bin: &Path,
-        route: &str,
-        cwd: &Path,
-        config: Option<&Path>,
-    ) -> Result<Self> {
+    pub(super) fn start(argv: &[String], cwd: &Path) -> Result<Self> {
+        let (bin, args) = argv.split_first().context("missing ACP executable")?;
         let mut command = Command::new(bin);
         command
-            .args(["acp", route])
+            .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
+            .env_remove(super::ACP_COMMANDS_ENV)
             .kill_on_drop(true);
-        if let Some(config) = config {
-            ensure!(
-                config.is_absolute(),
-                "PRIME_AGENT_PETAL_CONFIG must be an absolute path"
-            );
-            command.arg("--config").arg(config);
-        }
         for (name, _) in std::env::vars_os() {
             if name
                 .to_string_lossy()
@@ -56,18 +55,20 @@ impl Connection {
             }
         }
         pa_core::platform::process::set_new_process_group(command.as_std_mut());
-        let mut child = command.spawn().context("could not launch Petal ACP")?;
+        let mut child = command.spawn().context("could not launch ACP")?;
         if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
             pa_core::kernel::orphan_journal::record_orphan_process_state(pid, true);
         }
-        let input = child.stdin.take().context("Petal stdin was not piped")?;
-        let output = BufReader::new(child.stdout.take().context("Petal stdout was not piped")?);
+        let input = child.stdin.take().context("ACP stdin was not piped")?;
+        let output = BufReader::new(child.stdout.take().context("ACP stdout was not piped")?);
         Ok(Self {
             child,
             input: Some(input),
             output,
             frame: Vec::new(),
             id: 0,
+            #[cfg(unix)]
+            parent_permission: None,
         })
     }
 
@@ -75,18 +76,18 @@ impl Connection {
         let mut bytes = serde_json::to_vec(message)?;
         ensure!(
             bytes.len() < FRAME_LIMIT,
-            "Petal ACP request exceeded the frame limit"
+            "ACP request exceeded the frame limit"
         );
         bytes.push(b'\n');
-        let input = self.input.as_mut().context("Petal ACP input is closed")?;
+        let input = self.input.as_mut().context("ACP input is closed")?;
         timeout(RPC_TIMEOUT, input.write_all(&bytes))
             .await
-            .context("timed out writing to Petal")?
-            .context("could not write to Petal")?;
+            .context("timed out writing to ACP")?
+            .context("could not write to ACP")?;
         Ok(())
     }
 
-    /// EOF gives Petal a chance to gracefully close its own adapter tree.
+    /// EOF gives the ACP agent a chance to gracefully exit.
     /// Drop remains the bounded process-group fallback.
     pub(super) async fn close(&mut self) {
         drop(self.input.take());
@@ -107,18 +108,18 @@ impl Connection {
                 .output
                 .fill_buf()
                 .await
-                .context("could not read from Petal")?;
-            ensure!(!data.is_empty(), "Petal closed its ACP connection");
+                .context("could not read from ACP")?;
+            ensure!(!data.is_empty(), "ACP closed its ACP connection");
             let newline = data.iter().position(|&byte| byte == b'\n');
             let count = newline.map_or(data.len(), |pos| pos + 1);
             ensure!(
                 self.frame.len() + count <= FRAME_LIMIT,
-                "Petal ACP reply exceeded the frame limit"
+                "ACP reply exceeded the frame limit"
             );
             self.frame.extend_from_slice(&data[..count]);
             self.output.consume(count);
             if newline.is_some() {
-                let frame = serde_json::from_slice(&self.frame).context("invalid JSON from Petal");
+                let frame = serde_json::from_slice(&self.frame).context("invalid JSON from ACP");
                 self.frame.clear();
                 return frame;
             }
@@ -133,9 +134,9 @@ impl Connection {
         method: &str,
         params: Value,
         cancel: &CancellationToken,
-        mut update: impl FnMut(&Value) -> bool,
+        mut event: impl FnMut(PromptEvent<'_>) -> bool,
     ) -> Result<Value> {
-        ensure!(!cancel.is_cancelled(), "Petal request cancelled");
+        ensure!(!cancel.is_cancelled(), "ACP request cancelled");
         let prompt_session = (method == "session/prompt").then(|| params["sessionId"].clone());
         self.id += 1;
         let id = self.id;
@@ -148,20 +149,27 @@ impl Connection {
                 RPC_TIMEOUT
             };
         let mut cancelling = false;
+        #[cfg(unix)]
+        let parent_permission = self
+            .parent_permission
+            .clone()
+            .filter(|scope| scope.is_session(prompt_session.as_ref().and_then(Value::as_str)));
+        #[cfg(unix)]
+        let mut pending_calls = HashSet::new();
         loop {
             let frame = tokio::select! {
                 biased;
                 () = cancel.cancelled(), if !cancelling => {
-                    let Some(session) = &prompt_session else { bail!("Petal setup cancelled") };
+                    let Some(session) = &prompt_session else { bail!("ACP setup cancelled") };
                     timeout(CANCEL_TIMEOUT, self.send(&json!({
                         "jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}
-                    }))).await.context("Petal cancel write timed out")??;
+                    }))).await.context("ACP cancel write timed out")??;
                     cancelling = true;
                     deadline = Instant::now() + CANCEL_TIMEOUT;
                     continue;
                 }
                 message = timeout_at(deadline, self.next()) => {
-                    message.with_context(|| format!("Petal {method} timed out"))??
+                    message.with_context(|| format!("ACP {method} timed out"))??
                 }
             };
             if let Some(incoming) = frame["method"].as_str() {
@@ -169,24 +177,78 @@ impl Connection {
                     .get("id")
                     .filter(|id| id.is_string() || id.is_number())
                 {
-                    // The delegated process uses its own configured harness policy;
-                    // Prime never approves an ACP permission request or exposes
-                    // its own file/terminal/MCP capabilities to the child.
+                    // The native harness decides whether to ask. Except for the
+                    // explicitly opted-in parent bridge tools, decline as before.
+                    let params = &frame["params"];
+                    #[cfg(not(unix))]
+                    let selected: Option<&str> = None;
+                    #[cfg(unix)]
+                    let selected = (|| {
+                        if incoming != "session/request_permission"
+                            || frame["jsonrpc"] != "2.0"
+                            || cancelling
+                            || cancel.is_cancelled()
+                        {
+                            return None;
+                        }
+                        let scope = parent_permission.as_ref()?;
+                        let id = params.pointer("/toolCall/toolCallId")?.as_str()?;
+                        let option = scope.allow_once(params)?;
+                        pending_calls.remove(id).then_some(option)
+                    })();
                     let reply = if incoming == "session/request_permission" {
-                        json!({"result":{"outcome":{"outcome":"cancelled"}}})
+                        let outcome = selected.map_or_else(
+                            || json!({"outcome":"cancelled"}),
+                            |id| json!({"outcome":"selected","optionId":id}),
+                        );
+                        json!({"result":{"outcome":outcome}})
                     } else {
-                        json!({"error":{"code":-32601,"message":"Client capability not supported by Prime Petal children"}})
+                        json!({"error":{"code":-32601,"message":"Client capability not supported by Prime ACP children"}})
                     };
                     let mut response = reply;
                     response["jsonrpc"] = json!("2.0");
                     response["id"] = request_id.clone();
                     self.send(&response).await?;
+                    if incoming == "session/request_permission"
+                        && selected.is_none()
+                        && !cancelling
+                        && prompt_session.as_ref() == Some(&frame["params"]["sessionId"])
+                    {
+                        event(PromptEvent::PermissionDeclined(
+                            &frame["params"]["toolCall"],
+                        ));
+                    }
                 } else if incoming == "session/update"
                     && !cancelling
                     && prompt_session.as_ref() == Some(&frame["params"]["sessionId"])
-                    && !update(&frame["params"]["update"])
                 {
-                    cancel.cancel();
+                    let update = &frame["params"]["update"];
+                    // Require a pending call observed in this prompt. Notifications
+                    // come from the same adapter and are not authentication.
+                    #[cfg(unix)]
+                    if let Some(id) = update["toolCallId"].as_str().filter(|id| {
+                        parent_permission.is_some()
+                            && frame["jsonrpc"] == "2.0"
+                            && matches!(
+                                update["sessionUpdate"].as_str(),
+                                Some("tool_call" | "tool_call_update")
+                            )
+                            && !id.is_empty()
+                            && id.len() <= super::ID_BYTES
+                    }) {
+                        match update["status"].as_str() {
+                            Some("pending") if pending_calls.len() < 256 => {
+                                pending_calls.insert(id.to_owned());
+                            }
+                            Some("in_progress" | "completed" | "failed") => {
+                                pending_calls.remove(id);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !event(PromptEvent::Update(update)) {
+                        cancel.cancel();
+                    }
                 }
             } else if frame["id"].as_u64() == Some(id) {
                 if cancelling {
@@ -195,12 +257,12 @@ impl Connection {
                 if let Some(error) = frame.get("error") {
                     let message = error["message"].as_str().unwrap_or("unspecified ACP error");
                     let message = &message[..message.floor_char_boundary(message.len().min(1024))];
-                    bail!("Petal {method}: {message}");
+                    bail!("ACP {method}: {message}");
                 }
                 return frame
                     .get("result")
                     .cloned()
-                    .context("Petal returned no RPC result");
+                    .context("ACP returned no RPC result");
             }
         }
     }

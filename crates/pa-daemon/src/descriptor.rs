@@ -123,10 +123,10 @@ pub fn worker_launch_env(
                 .rest
                 .get("provider")
                 .and_then(Value::as_str)
-                == Some("petal")
+                == Some("acp")
         })
     {
-        env.insert(crate::petal::ROUTE_ENV.to_string(), route.to_string());
+        env.insert(crate::acp_child::ROUTE_ENV.to_string(), route.to_string());
     }
     if let Some(orphan_journal_path) = &descriptor.orphan_process_journal_path {
         env.insert(

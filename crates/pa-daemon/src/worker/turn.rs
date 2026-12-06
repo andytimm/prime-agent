@@ -433,6 +433,16 @@ impl TurnRunner {
         let Some((first, batched)) = items.split_first() else {
             return;
         };
+        let acp = engine.is_acp_child();
+        let acp_checkpoint = if acp {
+            super::queue::persist_queue_checkpoint(
+                &self.recovery,
+                &self.core,
+                QueueCheckpoint::AcpDelivery,
+            )
+        } else {
+            Ok(())
+        };
         let agent_start = self.agent_start_frame(first);
         self.emit_turn_event(agent_start.clone());
         self.emit_turn_event(json!({ "type": "turn_start" }));
@@ -1243,7 +1253,13 @@ impl TurnRunner {
             if file_backed {
                 engine.set_prompt_context_boundary(prompt_context_leaf);
             }
-            engine.run_prompt(prompt_index, request, &aborted_probe, &mut emit);
+            if let Err(error) = acp_checkpoint {
+                emit(EngineEvent::Done(Err(format!(
+                    "ACP delivery not sent: {error:#}"
+                ))));
+            } else {
+                engine.run_prompt(prompt_index, request, &aborted_probe, &mut emit);
+            }
             held_run_end
         });
         let held_run_end = turn.await.ok().flatten();
@@ -1261,7 +1277,7 @@ impl TurnRunner {
             // A shutdown never loses admitted input: the batch items whose
             // transcript row never persisted exist nowhere else, so they
             // return to the front of their lane, in order.
-            if core.shutdown_requested && !core.turn_cancelled {
+            if core.shutdown_requested && !core.turn_cancelled && !acp {
                 let lane_items = match lane {
                     Lane::Steering => &mut core.steering,
                     Lane::FollowUp => &mut core.follow_up,

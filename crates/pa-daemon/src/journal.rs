@@ -421,6 +421,12 @@ impl WorkerRecoveryJournal {
         self.latest.values().cloned().collect()
     }
 
+    pub(crate) fn latest_operation(&self, active_session_id: &str) -> Option<&str> {
+        self.latest
+            .get(active_session_id)
+            .map(|record| record.operation.as_str())
+    }
+
     /// Persist the pending queue lanes; latest record wins per session.
     ///
     /// # Errors

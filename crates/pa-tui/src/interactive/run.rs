@@ -342,6 +342,7 @@ async fn run_interactive_surface(
         let commands_tx = commands_tx.clone();
         let page_tx = page_tx.clone();
         let waits_through_update_restart = !matches!(route, SessionOpenRoute::Cli);
+        let prefer_saved_model = matches!(route, SessionOpenRoute::AgentsView { .. });
         tokio::spawn(async move {
             crate::update_restart_wait::wait_through_update_restart(
                 waits_through_update_restart,
@@ -382,6 +383,7 @@ async fn run_interactive_surface(
                         let session = SessionUi::open(
                             client,
                             &options,
+                            prefer_saved_model,
                             notes_tx,
                             compaction_abort_tx,
                             prompt_tx,
