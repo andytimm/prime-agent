@@ -38,26 +38,35 @@ impl Default for AppOptions {
 
 #[must_use]
 pub fn load_theme(name: &str) -> Theme {
-    let agent_dir = pa_types::platform::agent_dir();
-    load_theme_with_agent_dir(name, agent_dir.as_deref())
+    load_theme_with_warning(name, &crate::theme::ThemeLoadContext::default()).theme
 }
 
-fn load_theme_with_agent_dir(name: &str, agent_dir: Option<&std::path::Path>) -> Theme {
+/// Resolve a built-in or custom theme file using `ctx`, returning any warning
+/// when the configured name is unknown or unreadable and falls back to `prime`.
+#[must_use]
+pub fn load_theme_with_warning(
+    name: &str,
+    ctx: &crate::theme::ThemeLoadContext,
+) -> crate::theme::LoadedTheme {
     let mode = crate::theme::detect_color_mode();
-    if ["prime", "dark", "light"].contains(&name) {
-        return Theme::builtin(name, mode);
-    }
-    let path = std::path::Path::new(name);
-    if let Ok(theme) = crate::theme::load_theme_from_path(path, mode) {
-        return theme;
-    }
-    if let Some(agent_dir) = agent_dir {
-        let path = agent_dir.join("themes").join(format!("{name}.json"));
-        if let Ok(theme) = crate::theme::load_theme_from_path(&path, mode) {
-            return theme;
-        }
-    }
-    Theme::builtin("prime", mode)
+    crate::theme::load_theme_with_context(name, mode, ctx)
+}
+
+/// Resolve a custom theme off the paint path (AGENTS.md: first paint never
+/// awaits the package resolve behind `PackageManager::resolve`). The caller
+/// paints with [`crate::theme::LoadedTheme::prime_fallback`] immediately; the
+/// loaded theme — or its fallback warning — lands on the returned channel once
+/// the background resolve finishes.
+pub fn spawn_theme_resolution(
+    settings: std::sync::Arc<dyn crate::client_settings::ClientSettings>,
+    name: String,
+) -> tokio::sync::mpsc::UnboundedReceiver<crate::theme::LoadedTheme> {
+    let (theme_tx, theme_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::task::spawn_blocking(move || {
+        let context = settings.theme_context();
+        let _ = theme_tx.send(load_theme_with_warning(&name, &context));
+    });
+    theme_rx
 }
 
 /// Run the view against a session stream until the stream ends and the user exits. `on_submit`
@@ -342,32 +351,4 @@ pub fn render_frame_text(view: &mut AgentView, width: u16, height: u16) -> Vec<S
             stripped.iter().map(|s| s.content.as_str()).collect()
         })
         .collect()
-}
-
-#[cfg(test)]
-mod theme_loading_tests {
-    use super::load_theme_with_agent_dir;
-
-    #[test]
-    fn loads_selected_custom_theme_by_name_and_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let themes = dir.path().join("themes");
-        std::fs::create_dir(&themes).unwrap();
-        let path = themes.join("custom.json");
-        std::fs::write(
-            &path,
-            r##"{"name":"custom","vars":{"pink":"#f92672"},"colors":{"accent":"pink"}}"##,
-        )
-        .unwrap();
-        let expected =
-            crate::theme::load_theme_from_path(&path, crate::theme::detect_color_mode()).unwrap();
-        assert_eq!(
-            load_theme_with_agent_dir("custom", Some(dir.path())),
-            expected
-        );
-        assert_eq!(
-            load_theme_with_agent_dir(path.to_str().unwrap(), None),
-            expected
-        );
-    }
 }

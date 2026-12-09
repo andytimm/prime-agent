@@ -604,6 +604,9 @@ fn ledger_child_records(
             replied_since_task: false,
             progress_note: None,
             tool_use_count: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
             live_observation: None,
             direct_observation: Arc::new(Mutex::new(())),
             notice_delivered: true,
@@ -616,6 +619,8 @@ fn ledger_child_records(
             retirement: Retirement::live(),
             session_file: Some(edge.child),
             last_emitted_status: None,
+            last_published_outcome: None,
+            outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         });
     }

@@ -79,6 +79,7 @@ pub enum FactoryChild {
 /// `model_prompt_extras` select the cached prefix; everything else,
 /// settings included, feeds the dynamic tail. A conditional tail piece
 /// reads its condition from these inputs where its text lives.
+#[allow(clippy::struct_excessive_bools)] // the session-kind flags are the deliberate flat surface
 pub struct BuildSystemPromptOptions<'a> {
     pub settings: &'a SettingsManager,
     /// The replacement prompt, the appended prompt, and the AGENTS.md
@@ -107,6 +108,11 @@ pub struct BuildSystemPromptOptions<'a> {
     /// heartbeat firing). The wake-up facts the daemonless line states
     /// must match the embedding's wiring.
     pub daemonless: bool,
+    /// Whether the `python_repl` cell wait budget is armed for this session
+    /// (a completion lane exists): over-budget cells auto-background and
+    /// their completion notice wakes the session. Without it, a daemonless
+    /// session's cell-wait line keeps the long-blocking-work warning.
+    pub cell_wait_budget: bool,
     /// Whether `rlm.spawn` can create children in this session (the
     /// daemonless print host or a daemon worker); a daemonless session
     /// without one cannot spawn at all.
@@ -307,10 +313,10 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
     )];
     if options.daemonless {
         lines.push(if options.can_spawn {
-            "This session has no daemon: heartbeats never fire, and background `bash()` completions wake you with a queued `[bash-done]` turn; the run waits for live background commands and your subagents before it exits. Subagent replies and exit notices still wake you."
+            "This session has no daemon: heartbeats never fire, and a background `bash()` completion that lands while the run is still open wakes you with a queued completion notice; the run waits for your subagents and live background cells before it exits, but never for a lingering background command. Subagent replies and exit notices still wake you."
                 .to_string()
         } else {
-            "This session has no daemon: `rlm.spawn` is unavailable, heartbeats never fire, and background `bash()` completions wake you with a queued `[bash-done]` turn."
+            "This session has no daemon: `rlm.spawn` is unavailable, heartbeats never fire, and a background `bash()` completion that lands while the run is still open wakes you with a queued completion notice; the run waits for live background cells before it exits, but never for a lingering background command."
                 .to_string()
         });
     }
@@ -318,25 +324,38 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
         let agent_inbox = !options.daemonless && options.settings.get_agent_inbox_enabled();
         if agent_inbox {
             lines.push(
-                "This session has an agent inbox: bash completions, agent messages, child exits, heartbeats, and factory milestones wait in it, and a short `[inbox …]` notice announces new ones. When the notice says messages are waiting, read them with `msgs = await rlm.inbox.read()`. Your own `bash-done` messages need no reply; when nothing else needs action, end the turn silently."
+                "This session has an agent inbox: bash completions, agent messages, child exits, heartbeats, and factory milestones deliver inline at low volume and route to the pull-mode inbox under bursts or large swarms (announced by a `<harness_notice kind=\"inbox\" ...>` wake). When a notice says messages are waiting, read them with `msgs = await rlm.inbox.read()`. Your own `bash-done` messages need no reply; when nothing else needs action, end the turn silently."
                     .to_string(),
             );
         }
-        lines.push(format!(
-            "`await bash(cmd)` waits at most 1 second. If the command is still running, it returns a snapshot: `r.running` is True, `r.exit_code` is None, `r.output` is the output so far, and `r.handle` is the live handle. A completed result has `r.running` False and an integer `r.exit_code`. The command keeps running after a snapshot; end the turn and collect the final result {}.",
-            if agent_inbox {
-                "when its `[inbox …]` notice arrives"
-            } else {
-                "on the `[bash-done]` notification"
+        let bash_wait_lead = match options.settings.get_bash_await_timeout_ms() {
+            Some(ms) if ms % 1_000 == 0 => {
+                let secs = ms / 1_000;
+                let unit = if secs == 1 { "second" } else { "seconds" };
+                format!("`await bash(cmd)` waits up to {secs} {unit} for the command to finish.")
             }
+            Some(ms) => {
+                format!("`await bash(cmd)` waits up to {ms} ms for the command to finish.")
+            }
+            None => "`await bash(cmd)` waits for the command to finish, tightening the wait window when multiple background jobs or subagents are active.".to_string(),
+        };
+        let completion_notice = if options.daemonless {
+            "end the turn and wait for the harness completion notice — it arrives only while the run is still open; once you give your final answer, the run exits without waiting for a lingering background command and reaps its process group."
+        } else {
+            "end the turn and wait for the harness completion notice (delivered inline at low volume, or via `rlm.inbox.read()` during high-concurrency bursts)."
+        };
+        lines.push(format!(
+            "{bash_wait_lead} A completed result returns `BashResult` (`r.running` False, integer `r.exit_code`). If the command is still running when the wait window expires, it returns a `BashSnapshot` (`r.running` is True, `r.exit_code` is None, `r.output` is the output so far, and `r.handle` is the live handle) while the command keeps running; {completion_notice}"
         ));
         lines.push(
-            if options.daemonless {
+            if options.daemonless && !options.cell_wait_budget {
                 "Do not run long blocking work in a cell; start long Python work as an asyncio task and check on it in later cells."
+            } else if options.daemonless {
+                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A cell that outlives its wait budget auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered when it finishes."
             } else if agent_inbox {
-                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or inbox arrival ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its `[cell-done]` completion notice arrives in the inbox. A cell that outlives its wait budget auto-backgrounds the same way."
+                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or incoming harness notice ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered when it finishes (inline at low volume, or via `rlm.inbox.read()` during bursts). A cell that outlives its wait budget auto-backgrounds the same way."
             } else {
-                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or another incoming message ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion arrives as a `[cell-done]` notification. A cell that outlives its wait budget auto-backgrounds the same way."
+                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or another incoming message ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered directly when it finishes. A cell that outlives its wait budget auto-backgrounds the same way."
             }
             .to_string(),
         );
@@ -497,6 +516,7 @@ mod tests {
                 factory_child: None,
                 refine_child: false,
                 daemonless: false,
+                cell_wait_budget: false,
                 can_spawn: false,
             }
         }
@@ -654,11 +674,11 @@ mod tests {
 
     #[test]
     fn the_cell_wait_line_names_where_the_completion_arrives() {
-        const INBOX: &str = "its `[cell-done]` completion notice arrives in the inbox";
-        const NOTIFICATION: &str = "its completion arrives as a `[cell-done]` notification";
+        const INBOX: &str = "its completion notice is delivered when it finishes (inline at low volume, or via `rlm.inbox.read()` during bursts)";
+        const DIRECT: &str = "its completion notice is delivered directly when it finishes";
         let mut fixture = Fixture::new();
         let inbox = build_system_prompt(&fixture.options());
-        assert!(inbox.contains(INBOX) && !inbox.contains(NOTIFICATION));
+        assert!(inbox.contains(INBOX) && !inbox.contains(DIRECT));
 
         fixture.settings = SettingsManager::in_memory(&crate::settings::Settings {
             agent_inbox: Some(crate::settings::types::AgentInboxSettings {
@@ -669,8 +689,8 @@ mod tests {
         });
         let no_inbox = build_system_prompt(&fixture.options());
         assert!(
-            no_inbox.contains(NOTIFICATION) && !no_inbox.contains(INBOX),
-            "an inbox-disabled session gets the cell-done notification"
+            no_inbox.contains(DIRECT) && !no_inbox.contains(INBOX),
+            "an inbox-disabled session gets direct completion notices"
         );
     }
 
@@ -683,6 +703,31 @@ mod tests {
         let prompt = build_system_prompt(&options);
         assert!(prompt.contains("Image input: images are disabled by settings"));
         assert!(!prompt.contains("this model can see images"));
+    }
+
+    #[test]
+    fn daemonless_cell_wait_line_keys_on_the_armed_budget() {
+        // T-0328: a daemonless embedding with a completion lane arms the
+        // cell wait budget, so its line must teach the auto-background
+        // contract instead of the no-lane long-blocking-work warning.
+        let fixture = Fixture::new();
+        let mut budgeted = fixture.options();
+        budgeted.daemonless = true;
+        budgeted.cell_wait_budget = true;
+        let budgeted_prompt = build_system_prompt(&budgeted);
+        assert!(
+            !budgeted_prompt.contains("Do not run long blocking work in a cell"),
+            "the budgeted daemonless line must drop the no-lane warning: {budgeted_prompt}"
+        );
+        assert!(budgeted_prompt.contains("A cell that outlives its wait budget auto-backgrounds"));
+        // The no-lane daemonless embedding keeps #3523's warning, and a
+        // daemon session keeps its user-message wake claim.
+        let mut bare = fixture.options();
+        bare.daemonless = true;
+        assert!(build_system_prompt(&bare).contains("Do not run long blocking work in a cell"));
+        let mut daemon = fixture.options();
+        daemon.cell_wait_budget = true;
+        assert!(build_system_prompt(&daemon).contains("ends the wait early"));
     }
 
     #[test]

@@ -370,6 +370,17 @@ impl Supervisor {
         if let Some(runtime_metadata) = &runtime_metadata {
             durable_rest.insert("runtimeMetadata".to_string(), runtime_metadata.clone());
         }
+        // TS main.ts `telemetryDisabled`: only ever `Some(true)` (the enabled
+        // and settings-only cases stay absent on the wire). Resolve both the
+        // explicit wire flag and any daemon-level env opt-out (`PI_OFFLINE=1`,
+        // `DO_NOT_TRACK=1`, `PRIME_AGENT_TELEMETRY=0`) and retain it in
+        // `durable_rest` so relaunches and prepared update rosters keep it.
+        let effective_telemetry_disabled = (*telemetry_disabled == Some(true)
+            || pa_core::session_engine::telemetry::env_telemetry_disabled())
+        .then_some(true);
+        if effective_telemetry_disabled == Some(true) {
+            durable_rest.insert("telemetryDisabled".to_string(), json!(true));
+        }
         let recovery_journal_path = self.descriptor_dir.join(format!(
             "{worker_id}{}",
             crate::journal::RECOVERY_JOURNAL_SUFFIX
@@ -394,9 +405,7 @@ impl Supervisor {
             root_session_id: None,
             session_file: session_path.clone(),
             session_dir: session_dir.clone(),
-            // TS main.ts `telemetryDisabled`: only ever `Some(true)`
-            // (the enabled case stays absent on the wire).
-            telemetry_disabled: telemetry_disabled.and(Some(true)),
+            telemetry_disabled: effective_telemetry_disabled,
             created_at: now.clone(),
             updated_at: now,
             lifecycle: DaemonWorkerLifecycle::Starting,
@@ -669,17 +678,18 @@ impl Supervisor {
     /// The plain kill's stop aftermath, run on every route outcome: TS's root-kill block wraps
     /// the forward in a `finally`, so a hung worker still completes the stop. The stop's only
     /// `Err` is the tombstone persist, so the worker stays untouched and the kill retryable.
+    /// Returns `true` once the worker is stopped, retired from the registry, and finalized.
     pub(super) async fn finish_plain_kill_stop(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
         rest: &Map<String, Value>,
-    ) {
+    ) -> bool {
         if let Err(error) = self.stop_worker(resident).await {
             self.log_line(&format!(
                 "session worker {} stop after kill failed: {error:#}; the stop never durably started and stays retryable",
                 resident.worker_id
             ));
-            return;
+            return false;
         }
         // The archived-stop finalize (the plain kill's durable half): the killed tree's
         // scheduled jobs cancel durably and the root file carries the `archived` state, so
@@ -691,7 +701,7 @@ impl Supervisor {
             .and_then(crate::rlm_ledger::RlmLedgerDeleteReason::from_wire)
             .map(|_| crate::stop_cleanup::DeletedChild);
         self.finalize_worker_stop(resident, deleted_child.as_ref())
-            .await;
+            .await
     }
 
     /// The worker-driven idle passivation (TS's `idleEvictionMinutes`

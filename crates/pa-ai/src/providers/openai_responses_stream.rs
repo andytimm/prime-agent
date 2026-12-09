@@ -227,36 +227,46 @@ impl<'a> ResponsesStreamProcessor<'a> {
                     .map(|slot| slot.content_index);
                 if let Some(content_index) = content_index {
                     if self.block_kind(content_index) == Some("thinking") {
-                        let mut append = false;
                         if let Some(slot) = self.current_slot(output_index) {
-                            let last_part = slot
-                                .item
-                                .get_mut("summary")
-                                .and_then(|summary| summary.as_array_mut())
-                                .and_then(|parts| parts.last_mut());
-                            if let Some(last_part) = last_part {
-                                if let Some(Value::String(text)) = last_part
-                                    .as_object_mut()
-                                    .expect("part is an object")
-                                    .get_mut("text")
-                                {
-                                    text.push_str(delta);
-                                    append = true;
+                            if let Some(item_obj) = slot.item.as_object_mut() {
+                                let summary = item_obj
+                                    .entry("summary".to_string())
+                                    .or_insert_with(|| json!([]));
+                                if !summary.is_array() {
+                                    *summary = json!([]);
+                                }
+                                if let Some(parts) = summary.as_array_mut() {
+                                    if parts.is_empty() {
+                                        parts.push(json!({ "type": "summary_text", "text": "" }));
+                                    }
+                                    let last_part = parts.last_mut().expect("non-empty summary");
+                                    if !last_part.is_object() {
+                                        *last_part = json!({ "type": "summary_text", "text": "" });
+                                    }
+                                    let part_obj =
+                                        last_part.as_object_mut().expect("part is an object");
+                                    let text_entry = part_obj
+                                        .entry("text".to_string())
+                                        .or_insert_with(|| json!(""));
+                                    if !text_entry.is_string() {
+                                        *text_entry = json!("");
+                                    }
+                                    if let Some(Value::String(text)) = part_obj.get_mut("text") {
+                                        text.push_str(delta);
+                                    }
                                 }
                             }
                         }
-                        if append {
-                            if let Some(AssistantContent::Thinking(block)) =
-                                self.output.content.get_mut(content_index)
-                            {
-                                block.thinking.push_str(delta);
-                            }
-                            self.writer.push(AssistantMessageEvent::ThinkingDelta {
-                                content_index: content_index as u64,
-                                delta: delta.to_string(),
-                                partial: self.output.clone(),
-                            });
+                        if let Some(AssistantContent::Thinking(block)) =
+                            self.output.content.get_mut(content_index)
+                        {
+                            block.thinking.push_str(delta);
                         }
+                        self.writer.push(AssistantMessageEvent::ThinkingDelta {
+                            content_index: content_index as u64,
+                            delta: delta.to_string(),
+                            partial: self.output.clone(),
+                        });
                     }
                 }
             }
@@ -762,24 +772,31 @@ impl<'a> ResponsesStreamProcessor<'a> {
                     self.output.response_id = Some(id.to_string());
                 }
                 if let Some(usage) = response.get("usage") {
-                    let cached_tokens = usage
-                        .get("input_tokens_details")
+                    let input_details = usage.get("input_tokens_details");
+                    let cached_tokens = input_details
                         .and_then(|details| details.get("cached_tokens"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_write_tokens = input_details
+                        .and_then(|details| details.get("cache_write_tokens"))
                         .and_then(serde_json::Value::as_u64)
                         .unwrap_or(0);
                     let input_tokens = usage
                         .get("input_tokens")
                         .and_then(serde_json::Value::as_u64)
                         .unwrap_or(0);
-                    // OpenAI includes cached tokens in input_tokens; subtract them.
+                    // OpenAI includes cached and cache-written tokens in input_tokens; subtract
+                    // both so each bucket is priced at its own rate (#4451).
                     self.output.usage = Usage {
-                        input: input_tokens.saturating_sub(cached_tokens),
+                        input: input_tokens
+                            .saturating_sub(cached_tokens)
+                            .saturating_sub(cache_write_tokens),
                         output: usage
                             .get("output_tokens")
                             .and_then(serde_json::Value::as_u64)
                             .unwrap_or(0),
                         cache_read: cached_tokens,
-                        cache_write: 0,
+                        cache_write: cache_write_tokens,
                         total_tokens: usage
                             .get("total_tokens")
                             .and_then(serde_json::Value::as_u64)
@@ -1033,5 +1050,143 @@ mod tests {
             }
             other => panic!("expected tool call, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn reasoning_summary_text_delta_lazily_initializes_missing_part_and_text() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gpt-5", "name": "GPT-5", "provider": "openai", "api": "openai-responses",
+            "baseUrl": "https://unused.invalid", "reasoning": true, "input": ["text"],
+            "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        }))
+        .unwrap();
+
+        // Case 1: delta arrives before any `response.reasoning_summary_part.added`.
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            for event in [
+                json!({"type": "response.output_item.added", "output_index": 0,
+                    "item": {"id": "rs_1", "type": "reasoning", "summary": []}}),
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
+                    "summary_index": 0, "delta": "First "}),
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
+                    "summary_index": 0, "delta": "thought."}),
+            ] {
+                processor.handle_event(&event).unwrap();
+            }
+        }
+        writer.end(Some(output.clone()));
+        let deltas: Vec<String> = stream
+            .collect()
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                AssistantMessageEvent::ThinkingDelta { delta, .. } => Some(delta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["First ", "thought."]);
+        match &output.content[0] {
+            AssistantContent::Thinking(block) => assert_eq!(block.thinking, "First thought."),
+            other => panic!("expected thinking block, got {other:?}"),
+        }
+
+        // Case 2: `reasoning_summary_part.added` omits `"text"`.
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            for event in [
+                json!({"type": "response.output_item.added", "output_index": 0,
+                    "item": {"id": "rs_2", "type": "reasoning"}}),
+                json!({"type": "response.reasoning_summary_part.added", "output_index": 0,
+                    "part": {"type": "summary_text"}}),
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
+                    "summary_index": 0, "delta": "Second thought."}),
+            ] {
+                processor.handle_event(&event).unwrap();
+            }
+        }
+        writer.end(Some(output.clone()));
+        let deltas: Vec<String> = stream
+            .collect()
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                AssistantMessageEvent::ThinkingDelta { delta, .. } => Some(delta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["Second thought."]);
+        match &output.content[0] {
+            AssistantContent::Thinking(block) => assert_eq!(block.thinking, "Second thought."),
+            other => panic!("expected thinking block, got {other:?}"),
+        }
+    }
+
+    /// Discussion #4451: a terminal response reports cache reads and cache writes in
+    /// `input_tokens_details`, both included in `input_tokens`; each bucket is priced at its own
+    /// configured rate instead of billing writes as ordinary input.
+    #[test]
+    fn completed_usage_prices_reported_cache_reads_and_writes() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gpt-5", "name": "GPT-5", "provider": "openai", "api": "openai-responses",
+            "baseUrl": "https://unused.invalid", "reasoning": false, "input": ["text"],
+            "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 2, "output": 0, "cacheRead": 0.1, "cacheWrite": 2.5}
+        }))
+        .unwrap();
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            processor
+                .handle_event(&json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_usage",
+                        "usage": {
+                            "input_tokens": 12000,
+                            "output_tokens": 100,
+                            "total_tokens": 12100,
+                            "input_tokens_details": {"cached_tokens": 4000, "cache_write_tokens": 7000}
+                        }
+                    }
+                }))
+                .unwrap();
+        }
+        assert_eq!(
+            (
+                output.usage.input,
+                output.usage.cache_read,
+                output.usage.cache_write,
+                output.usage.output
+            ),
+            (1000, 4000, 7000, 100)
+        );
+        assert_eq!(output.usage.total_tokens, 12100);
+        // $2/M ordinary + $0.10/M reads + $2.50/M writes on the input side = $0.01990.
+        assert!((output.usage.cost.input.as_f64() - 0.002).abs() < 1e-12);
+        assert!((output.usage.cost.cache_read.as_f64() - 0.000_4).abs() < 1e-12);
+        assert!((output.usage.cost.cache_write.as_f64() - 0.017_5).abs() < 1e-12);
+        assert!((output.usage.cost.total.as_f64() - 0.019_9).abs() < 1e-12);
     }
 }
