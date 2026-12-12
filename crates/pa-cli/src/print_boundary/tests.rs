@@ -100,6 +100,7 @@ async fn faux_engine_with_telemetry(
         })
         .expect("a session manager");
     let engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         cell_wake: None,
         on_background_cell: None,
         on_late_sent_agent_message: None,

@@ -103,6 +103,7 @@ async fn engine_runs_tool_loop_and_persists() {
         inner_stream(model, context, options)
     });
     let engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         cell_wake: None,
         on_background_cell: None,
         on_late_sent_agent_message: None,
@@ -217,6 +218,7 @@ async fn spawned_child_prompt_stamps_its_depth() {
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
     let engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         cell_wake: None,
         on_background_cell: None,
         on_late_sent_agent_message: None,
@@ -294,6 +296,7 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
         stream_fn: pa_agent::stream::StreamFn,
     ) -> SessionEngineConfig {
         SessionEngineConfig {
+            foreground_request_context: None,
             cell_wake: None,
             on_background_cell: None,
             on_late_sent_agent_message: None,
@@ -437,6 +440,7 @@ async fn create_session_registers_the_kernel_backed_tools_without_cron_wiring() 
     let agent_model = crate::session_engine::provider_adapter::json_round_trip(&model).unwrap();
     let stream_fn = crate::session_engine::provider_adapter::real_stream_fn(None, model.clone());
     let engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         cell_wake: None,
         on_background_cell: None,
         cron_store: None,
@@ -498,6 +502,7 @@ async fn create_session_appends_missing_resume_settings_rows() {
         ))
         .unwrap();
     let engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         cell_wake: None,
         on_background_cell: None,
         on_late_sent_agent_message: None,
@@ -615,6 +620,7 @@ async fn engine_over(
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
     let engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         cell_wake: None,
         on_background_cell: None,
         cron_store,
@@ -787,6 +793,7 @@ async fn engine_build_restores_late_sent_agent_message_receipts() {
     };
     let provider = Arc::new(ScriptedProvider::new(model.clone()));
     let engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         cell_wake: None,
         on_background_cell: None,
         cwd: cwd.clone(),
@@ -892,6 +899,7 @@ async fn late_receipts_recorded_before_the_row_lands_apply_on_landing() {
         }),
     };
     let engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         cell_wake: None,
         on_background_cell: None,
         on_late_sent_agent_message: None,
@@ -1023,6 +1031,7 @@ async fn a_fresh_session_reports_skill_problems_on_its_first_turn() {
     std::fs::create_dir_all(user_goal.parent().unwrap()).unwrap();
     std::fs::write(&user_goal, "---\nname: goal\ndescription: Mine\n---\nBody").unwrap();
     let engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         cwd,
         agent_dir: agent_dir.clone(),
         model: Some(model),
@@ -1139,6 +1148,7 @@ async fn a_committed_compaction_finishes_when_the_abort_lands_after_the_commit()
     let agent_model = crate::session_engine::provider_adapter::json_round_trip(&model).unwrap();
     let stream_fn = crate::session_engine::provider_adapter::real_stream_fn(None, model.clone());
     let mut engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         cwd,
         agent_dir,
         model: Some(agent_model),
@@ -1254,6 +1264,7 @@ async fn a_model_switch_rebuilds_the_system_prompt_for_the_next_request() {
     provider.push_text_turn("first reply");
     provider.push_text_turn("second reply");
     let engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         cwd,
         agent_dir,
         model: crate::session_engine::provider_adapter::json_round_trip(&text_model),

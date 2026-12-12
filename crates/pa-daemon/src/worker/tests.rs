@@ -554,3 +554,87 @@ async fn suspended_state_waits_for_idle_during_busy_abort_and_broadcasts_clear_o
         "resume_queued_input must broadcast a session_action_update clearing queuedInputSuspended"
     );
 }
+
+#[tokio::test]
+async fn time_budget_expires_a_native_turn_and_does_not_leak_to_the_next_prompt() {
+    let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::TempDir::new().unwrap();
+    let worker = Arc::new(Worker::new(
+        WorkerConfig {
+            socket_path: dir.path().join("worker.sock"),
+            supervisor_socket_path: PathBuf::new(),
+            token: "token".into(),
+            worker_instance_id: String::new(),
+            active_session_id: "budget-test".into(),
+            agent_dir: dir.path().join("agent"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: Some(true),
+            script: Some(json!({
+                "engine": "faux",
+                "responses": ["warm", { "text": "should not arrive", "delayMs": 30000 }, "ordinary reply"]
+            })),
+        },
+        None,
+    ));
+    let created = worker
+        .dispatch("create", &json!({ "noSession": true, "cwd": dir.path() }))
+        .await;
+    assert!(created.success, "{created:?}");
+    let warm = worker
+        .dispatch("prompt_and_wait", &json!({ "message": "warm the engine" }))
+        .await;
+    assert!(warm.success, "{warm:?}");
+    let mut events = worker.events.subscribe();
+    let timed = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        worker.dispatch(
+            "prompt_and_wait",
+            &json!({ "message": "/persist 1s inspect the fixture" }),
+        ),
+    )
+    .await
+    .expect("the deadline interrupts the 30s fetch");
+    assert!(!timed.success, "{timed:?}");
+    assert!(
+        format!("{timed:?}").contains(crate::turn_time_budget::EXPIRED),
+        "{timed:?}"
+    );
+    let budget_events = session_events_since(&mut events);
+    assert!(
+        budget_events
+            .iter()
+            .any(|event| event["type"] == "time_budget" && event["deadlineMs"].is_u64()),
+        "{budget_events:?}"
+    );
+    assert!(
+        budget_events
+            .iter()
+            .any(|event| event["type"] == "time_budget" && event["expired"] == true),
+        "{budget_events:?}"
+    );
+    assert!(
+        budget_events.iter().any(|event| {
+            event.pointer("/message/role").and_then(Value::as_str) == Some("user")
+                && event["message"].to_string().contains("inspect the fixture")
+                && !event["message"].to_string().contains("/persist")
+        }),
+        "{budget_events:?}"
+    );
+    assert!(worker.core.lock().unwrap().time_budget.is_none());
+    let next = worker
+        .dispatch("prompt_and_wait", &json!({ "message": "normal follow-up" }))
+        .await;
+    assert!(next.success, "{next:?}");
+    let tail = session_events_since(&mut events);
+    assert!(
+        tail.iter()
+            .any(|event| event.to_string().contains("ordinary reply")),
+        "{tail:?}"
+    );
+    assert!(
+        !tail.iter().any(|event| event["type"] == "time_budget"),
+        "{tail:?}"
+    );
+}

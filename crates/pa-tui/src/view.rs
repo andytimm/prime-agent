@@ -119,6 +119,7 @@ pub struct AgentView {
     pub pulse_frame: usize,
     /// When the current working loader started (elapsed label).
     pub working_since: Option<std::time::Instant>,
+    pub(crate) time_budget_deadline_ms: Option<u64>,
     pub retry: Option<crate::chat::RetryState>,
     /// The one panel that owns the frame while open; `None` is the bare editor dock. One field holds
     /// it, so two panels can never be open at once, and keys, render, paste, mouse and cursor all
@@ -382,6 +383,7 @@ impl AgentView {
             compaction_generation: 0,
             pulse_frame: 0,
             working_since: None,
+            time_budget_deadline_ms: None,
             retry: None,
             overlay: None,
             side_pane: None,

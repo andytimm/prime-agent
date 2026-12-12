@@ -91,6 +91,7 @@ impl Worker {
 
         AgentConnectionState {
             is_streaming: core.busy,
+            time_budget_deadline_ms: core.time_budget.map(|budget| budget.deadline_ms),
             is_compacting: core.compacting,
             active_session_id: Some(core.active_session_id.clone()),
             cwd: core.cwd.clone(),

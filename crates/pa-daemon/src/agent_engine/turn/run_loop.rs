@@ -75,6 +75,11 @@ impl AgentSessionEngine {
         self.quota_parked_this_run
             .store(false, std::sync::atomic::Ordering::SeqCst);
         loop {
+            if aborted() && self.turn_time_budget.lock().unwrap().is_some() {
+                self.drop_turn_boundary_requests();
+                emit(EngineEvent::DoneAborted);
+                return;
+            }
             // A stale overflow error gets its compact-and-retry attempt on the
             // newly admitted prompt, then an earlier threshold crossing compacts
             // first.
@@ -199,6 +204,10 @@ impl AgentSessionEngine {
                     return;
                 }
                 BoundaryRun::Proceed => {}
+            }
+            if self.turn_time_budget.lock().unwrap().is_some() {
+                emit(EngineEvent::Done(Ok(())));
+                return;
             }
             // The settled turn's usage crossing the headroom auto-compacts; the
             // autonomous continuation decision below still runs after it.

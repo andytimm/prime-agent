@@ -354,6 +354,8 @@ impl Worker {
             inbox_batch_allow_inline: true,
             inbox_shown_unaccepted: std::collections::BTreeSet::new(),
             run_cut_at_tool_boundary: false,
+            time_budget: None,
+            time_budget_handoff: None,
             running_tool_calls: std::collections::HashSet::new(),
             running_admission_ids: std::collections::HashSet::new(),
             tool_use_count: 0,

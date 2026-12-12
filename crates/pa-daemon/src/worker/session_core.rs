@@ -122,6 +122,10 @@ pub(crate) struct SessionCore {
     /// The last run ended at a tool boundary with a steer queued: that steer
     /// cut it, so the row that cut it continues the turn at once.
     pub(crate) run_cut_at_tool_boundary: bool,
+    pub(crate) time_budget: Option<crate::turn_time_budget::TurnTimeBudget>,
+    /// Only the specific admitted human steer that cut the run can inherit its deadline.
+    pub(crate) time_budget_handoff:
+        Option<(String, String, crate::turn_time_budget::TurnTimeBudget)>,
 }
 
 impl SessionCore {
@@ -213,6 +217,8 @@ impl SessionCore {
             inbox_batch_allow_inline: true,
             inbox_shown_unaccepted: std::collections::BTreeSet::new(),
             run_cut_at_tool_boundary: false,
+            time_budget: None,
+            time_budget_handoff: None,
         }
     }
 }

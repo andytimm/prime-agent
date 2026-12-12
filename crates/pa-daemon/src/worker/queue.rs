@@ -377,6 +377,7 @@ pub(crate) fn gather_delivery_batch(core: &mut SessionCore, lane: Lane) -> Vec<Q
     }
     if first.custom_message.is_some()
         || first.policy == TurnPolicy::Direct
+        || crate::turn_time_budget::is_command(&first.message)
         || crate::session_commands::parse_prompt_session_command(&first.message).is_some()
     {
         batch.push(items.pop_front().expect("front checked"));
@@ -389,6 +390,7 @@ pub(crate) fn gather_delivery_batch(core: &mut SessionCore, lane: Lane) -> Vec<Q
             if next.policy != first_policy
                 || next.custom_message.is_some()
                 || (forced && !next.forced_batch)
+                || crate::turn_time_budget::is_command(&next.message)
                 || crate::session_commands::parse_prompt_session_command(&next.message).is_some()
             {
                 break;

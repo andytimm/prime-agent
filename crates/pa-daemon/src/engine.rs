@@ -122,6 +122,21 @@ pub trait SessionEngine: Send + Sync {
         emit: &mut dyn FnMut(EngineEvent) -> bool,
     );
 
+    /// Run one user task under a daemon-owned cutoff. Other engine types
+    /// must not silently accept the command without honoring the budget.
+    fn run_budgeted_prompt(
+        &self,
+        _prompt_index: usize,
+        _request: PromptRequest,
+        _budget: crate::TurnTimeBudget,
+        _aborted: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(EngineEvent) -> bool,
+    ) {
+        emit(EngineEvent::Done(Err(
+            "Time budgets require a native Prime session.".into(),
+        )));
+    }
+
     /// Abort the in-flight turn eagerly: the live run's provider fetch
     /// cancels immediately, not at the next streamed event. Engines without
     /// a real agent loop no-op.

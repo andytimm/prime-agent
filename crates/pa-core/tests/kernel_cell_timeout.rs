@@ -245,6 +245,7 @@ async fn run_cells(
     };
 
     let engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         on_late_sent_agent_message: None,
         semantic_edges: None,
         cron_store: None,

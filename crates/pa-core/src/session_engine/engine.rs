@@ -22,6 +22,9 @@ use super::{AgentSession, PromptOptions, PromptOutcome};
 /// keeps the background task from outliving a wedged server forever).
 const MCP_SETTLE_PER_SERVER_TIMEOUT_MS: u64 = 10_000;
 
+/// Append request-only context to the main driver, not side questions or compaction.
+pub type ForegroundRequestContext = Arc<dyn Fn(&mut pa_agent::stream::LlmContext) + Send + Sync>;
+
 /// Everything needed to assemble a session.
 #[derive(Default)]
 pub struct SessionEngineConfig {
@@ -30,6 +33,7 @@ pub struct SessionEngineConfig {
     pub model: Option<Model>,
     pub thinking_level: Option<ThinkingLevel>,
     pub stream_fn: Option<StreamFn>,
+    pub foreground_request_context: Option<ForegroundRequestContext>,
     pub tools: Vec<Arc<dyn pa_agent::types::AgentTool>>,
     pub custom_system_prompt: Option<String>,
     /// Explicit append-system-prompt sources from the host; overrides file discovery.
@@ -829,6 +833,13 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         refinement_settings.reopen(),
         std::sync::Arc::clone(&timing_stream_fn),
     );
+    let timing_stream_fn: StreamFn = match config.foreground_request_context.take() {
+        Some(decorate) => Arc::new(move |model, mut context, options| {
+            decorate(&mut context);
+            timing_stream_fn(model, context, options)
+        }),
+        None => timing_stream_fn,
+    };
     let semantic_recorder = config.semantic_edges.take().map(|identity| {
         std::sync::Arc::new(super::semantic_edges::SemanticEdgeRecorder::open(identity))
     });

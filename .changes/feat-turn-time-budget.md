@@ -1,0 +1,1 @@
+- Give a native Prime task a visible time budget with `/persist 30m <task>`, without changing its reasoning effort or permissions.

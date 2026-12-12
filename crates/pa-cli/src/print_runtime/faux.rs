@@ -140,6 +140,7 @@ pub(crate) async fn build_faux_engine_with(
     } = super::headless_embedding_fields(embedding);
     let engine = pa_core::session_engine::engine::create_session(
         pa_core::session_engine::engine::SessionEngineConfig {
+            foreground_request_context: None,
             cell_wake: None,
             on_background_cell: None,
             on_late_sent_agent_message,

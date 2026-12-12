@@ -210,6 +210,7 @@ impl SessionUi {
             resync_bash: None,
             attach_compacting: None,
             loader_anchor_ms: None,
+            time_budget_snapshot_ms: None,
             side_bash: None,
             side_bash_discarded: None,
             side_bash_counter: 0,
@@ -524,6 +525,10 @@ impl SessionUi {
         self.pending_queue = Some(reconstructed.queued);
         self.pending_snapshot = Some(reconstructed.chat);
         self.loader_anchor_ms = reconstructed.last_user_prompt_ms;
+        self.time_budget_snapshot_ms = attach
+            .snapshot
+            .pointer("/state/timeBudgetDeadlineMs")
+            .and_then(Value::as_u64);
         self.goal_view.seed(reconstructed.goal.unwrap_or_default());
         self.settled = None;
         self.outcome_after_compaction = None;
@@ -605,6 +610,7 @@ impl SessionUi {
     /// Fold the pending snapshot into the view (fresh transcript, footer
     /// labels). Called after attach and after every session switch.
     pub(crate) fn rebuild_view(&mut self, view: &mut AgentView, kind: &RebuildKind) {
+        view.time_budget_deadline_ms = self.time_budget_snapshot_ms.take();
         let resync_bash = self.resync_bash.take();
         // The held cards' fate diverges by rebuild: a rebind drops them with the
         // old transcript, a resync keeps them mounted above the indicator.

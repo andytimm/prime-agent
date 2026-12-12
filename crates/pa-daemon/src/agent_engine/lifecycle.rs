@@ -147,6 +147,7 @@ impl AgentSessionEngine {
             goal_queue_purge: std::sync::Mutex::new(None),
             background_skip_wake_armed: std::sync::atomic::AtomicBool::new(false),
             stale_goal_terminal_pending: std::sync::Mutex::new(None),
+            turn_time_budget: Arc::new(std::sync::Mutex::new(None)),
             turn_abort_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             queue_modes,
             registered_jobs_probe: std::sync::Mutex::new(None),
@@ -1195,6 +1196,14 @@ impl AgentSessionEngine {
             model: Some(agent_model),
             thinking_level: Some(map_thinking_level(self.effective_thinking())),
             stream_fn: Some(stream_fn),
+            foreground_request_context: Some({
+                let budget = Arc::clone(&self.turn_time_budget);
+                Arc::new(move |context| {
+                    if let Some(budget) = *budget.lock().unwrap() {
+                        budget.add_context(context.system_prompt.get_or_insert_with(String::new));
+                    }
+                })
+            }),
             // Model tools: `python_repl` only; the engine adds the kernel-backed `python_repl` tool itself.
             tools: vec![],
             custom_system_prompt: create_resources.system_prompt,
