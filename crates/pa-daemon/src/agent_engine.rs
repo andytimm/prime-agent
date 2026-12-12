@@ -164,6 +164,7 @@ pub struct AgentSessionEngine {
     /// Wakes `run_turn_once` when `abort_in_flight_turn` fires so aborts
     /// arriving during `<pickup, AgentStart>` or silent provider waits are
     /// never dropped even before `Agent::inner.run` is installed.
+    turn_time_budget: Arc<std::sync::Mutex<Option<crate::turn_time_budget::TurnTimeBudget>>>,
     pub(crate) turn_abort_notify: std::sync::Arc<tokio::sync::Notify>,
     /// Per-session frequency-based inbox router (inline vs pull-mode).
     pub(crate) inbox_router: std::sync::Arc<pa_core::session_engine::inbox::InboxRouter>,

@@ -25,6 +25,11 @@ impl Worker {
         if message.is_empty() && images.is_empty() {
             return response_failure(None, "prompt", "Prompt cannot be empty", None);
         }
+        let budgeted = crate::turn_time_budget::is_command(message)
+            && payload.get("customMessage").is_none_or(Value::is_null);
+        if let Some(Err(error)) = budgeted.then(|| crate::turn_time_budget::parse(message)) {
+            return response_failure(None, "prompt", error, None);
+        }
         let streaming_behavior = payload.get("streamingBehavior").and_then(Value::as_str);
         let custom_message = match parse_custom_message(payload.get("customMessage")) {
             Ok(custom_message) => custom_message,
@@ -81,7 +86,17 @@ impl Worker {
             .get("admissionId")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| {
+                // The TUI normally sends no ownership id. A human steer
+                // needs a private admission identity for an exact handoff;
+                // do not identify it by its mutable queue position or text.
+                (!budgeted
+                    && custom_message.is_none()
+                    && streaming_behavior == Some("steer")
+                    && self.core.lock().unwrap().time_budget.is_some())
+                .then(|| format!("budget-steer:{}", uuid::Uuid::new_v4()))
+            });
         if let Some(admission_id) = &admission_id {
             self.register_prompt_admission(
                 admission_id,
@@ -110,7 +125,7 @@ impl Worker {
             // (TS prompt admission with queueIfBusy=false never queues).
             let queued_behind_work = core.busy;
             let lane = match streaming_behavior {
-                Some("steer") => Lane::Steering,
+                Some("steer") if !budgeted => Lane::Steering,
                 // An idle session's prompt IS the next run, so it takes the steering
                 // lane — otherwise a steering delivery arriving in the same window would
                 // jump the prompt's turn.
@@ -195,6 +210,14 @@ impl Worker {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if crate::turn_time_budget::is_command(message) {
+            return response_failure(
+                None,
+                command,
+                "Submit /persist as a new prompt, not a queued steer.",
+                None,
+            );
+        }
         let custom_message = match parse_custom_message(payload.get("customMessage")) {
             Ok(custom_message) => custom_message,
             Err(error) => return response_failure(None, lane.as_str(), &error, None),

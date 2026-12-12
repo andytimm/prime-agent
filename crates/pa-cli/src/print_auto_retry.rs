@@ -498,6 +498,7 @@ mod tests {
             json_round_trip(&text_model).expect("text model crosses boundary");
         let session_manager = SessionManager::persisted(dir.path(), &dir.path().join("sessions"));
         let engine = create_session(SessionEngineConfig {
+            foreground_request_context: None,
             cell_wake: None,
             on_background_cell: None,
             on_late_sent_agent_message: None,

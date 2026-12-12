@@ -59,6 +59,8 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         inbox_batch_allow_inline: true,
         inbox_shown_unaccepted: std::collections::BTreeSet::new(),
         run_cut_at_tool_boundary: false,
+        time_budget: None,
+        time_budget_handoff: None,
         running_tool_calls: std::collections::HashSet::new(),
         running_admission_ids: std::collections::HashSet::new(),
         tool_use_count: 0,
@@ -140,6 +142,7 @@ struct GateProbeEngine {
     before_delivery: Mutex<Option<Box<dyn Fn() + Send>>>,
     boundaries: Mutex<Vec<Option<String>>>,
     turns_done: std::sync::atomic::AtomicUsize,
+    timed_prompts: Mutex<Vec<(String, crate::TurnTimeBudget)>>,
 }
 
 impl SessionEngine for GateProbeEngine {
@@ -168,6 +171,21 @@ impl SessionEngine for GateProbeEngine {
                 return;
             }
         }
+    }
+
+    fn run_budgeted_prompt(
+        &self,
+        prompt_index: usize,
+        request: PromptRequest,
+        budget: crate::TurnTimeBudget,
+        aborted: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(EngineEvent) -> bool,
+    ) {
+        self.timed_prompts
+            .lock()
+            .unwrap()
+            .push((request.message.clone(), budget));
+        self.run_prompt(prompt_index, request, aborted, emit);
     }
 
     fn run_side_question(
@@ -1026,4 +1044,70 @@ async fn prompt_restore_boundary_is_supplied_only_for_file_backed_stores() {
             "boundary capture must match durable ownership (file_backed={file_backed})"
         );
     }
+}
+
+#[tokio::test]
+async fn time_budget_follows_the_specific_human_steer_without_renewing() {
+    let engine = Arc::new(GateProbeEngine {
+        frames: vec![
+            EngineEvent::TurnEnd {
+                message: json!({"role":"assistant","stopReason":"toolUse"}),
+                tool_results: vec![json!({"role":"toolResult","toolCallId":"a"})],
+            },
+            EngineEvent::AgentEnd {
+                messages: vec![],
+                aborted: false,
+            },
+            EngineEvent::Done(Ok(())),
+        ],
+        ..GateProbeEngine::default()
+    });
+    let runner = burst_runner(engine.clone());
+    let item = |message: &str, id: &str| QueuedItem {
+        priority: QueuePriority::Human,
+        preview: None,
+        message: message.into(),
+        custom_message: None,
+        agent_message: None,
+        queue_key: None,
+        admission_id: Some(id.into()),
+        images: Vec::new(),
+        done: None,
+        queue_visible: true,
+        policy: TurnPolicy::Queued,
+        forced_batch: false,
+    };
+    runner
+        .core
+        .lock()
+        .unwrap()
+        .steering
+        .push_back(item("change direction", "cut"));
+    runner
+        .run_turn(
+            engine.clone(),
+            Lane::Steering,
+            vec![item("/persist 30s look first", "start")],
+        )
+        .await;
+    let steer = runner.core.lock().unwrap().steering.pop_front().unwrap();
+    runner
+        .run_turn(engine.clone(), Lane::Steering, vec![steer])
+        .await;
+    runner
+        .run_turn(
+            engine.clone(),
+            Lane::FollowUp,
+            vec![item("new question", "later")],
+        )
+        .await;
+    let observed = engine.timed_prompts.lock().unwrap();
+    let initial = observed[0].1;
+    assert_eq!(
+        *observed,
+        vec![
+            ("look first".to_string(), initial),
+            ("change direction".to_string(), initial)
+        ]
+    );
 }

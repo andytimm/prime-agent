@@ -142,6 +142,7 @@ async fn abort_during_a_kernel_cell_settles_the_turn_immediately() {
     provider.push_text_turn("the cell completed");
 
     let engine = create_session(SessionEngineConfig {
+        foreground_request_context: None,
         cell_wake: None,
         on_background_cell: None,
         on_late_sent_agent_message: None,

@@ -34,6 +34,16 @@ impl SessionUi {
             return Ok(());
         }
 
+        if name == "persist" && args.split_whitespace().count() < 2 {
+            let duration = if args.is_empty() { "30m" } else { &args };
+            view.editor.set_text(&format!("/persist {duration} "));
+            self.note(
+                "Add a task after the duration. The budget applies only to that task.",
+                view,
+            );
+            return Ok(());
+        }
+
         // Client-local commands this build implements (not TS builtins).
         match name.as_str() {
             "help" => {

@@ -254,6 +254,8 @@ pub struct AgentConnectionState {
     pub thinking_level: String,
     pub service_tier: String,
     pub available_thinking_levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_budget_deadline_ms: Option<u64>,
     pub is_streaming: bool,
     pub is_compacting: bool,
     pub is_bash_running: bool,

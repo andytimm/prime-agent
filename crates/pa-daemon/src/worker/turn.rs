@@ -460,8 +460,34 @@ impl TurnRunner {
         } else {
             Ok(())
         };
+        let budget_command = (first.custom_message.is_none()
+            && crate::turn_time_budget::is_command(&first.message))
+        .then(|| crate::turn_time_budget::parse(&first.message));
+        let (budget, budget_error) = {
+            let mut core = self.core.lock().unwrap();
+            let inherited = core
+                .time_budget_handoff
+                .take()
+                .and_then(|(generation, id, budget)| {
+                    (generation == core.generation && first.admission_id.as_ref() == Some(&id))
+                        .then_some(budget)
+                });
+            let result = match budget_command {
+                Some(Ok((duration, _))) => (
+                    Some(crate::turn_time_budget::TurnTimeBudget::start(duration)),
+                    None,
+                ),
+                Some(Err(error)) => (None, Some(error)),
+                None => (inherited, None),
+            };
+            core.time_budget = result.0;
+            result
+        };
         let agent_start = self.agent_start_frame(first);
         self.emit_turn_event(agent_start.clone());
+        if let Some(budget) = budget {
+            self.emit_turn_event(json!({"type": "time_budget", "deadlineMs": budget.deadline_ms}));
+        }
         self.emit_turn_event(json!({ "type": "turn_start" }));
         // The pane reporter's run boundary (TS `agent_start`): working.
         self.herdr.lock().unwrap().run_started();
@@ -482,7 +508,10 @@ impl TurnRunner {
                     images: item.images.clone(),
                 })
                 .collect(),
-            message: first.message.clone(),
+            message: match budget_command {
+                Some(Ok((_, prompt))) => prompt.to_string(),
+                _ => first.message.clone(),
+            },
             images: first.images.clone(),
             source: "user".to_string(),
             // A custom row alone is not evidence of agent-message delivery.
@@ -585,6 +614,8 @@ impl TurnRunner {
         // The accepted prefix must survive an engine panic after persistence.
         let accepted_prefix = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let accepted_prefix_seen = Arc::clone(&accepted_prefix);
+        let budget_recovery = Arc::clone(&self.recovery);
+        let budget_core = Arc::clone(&self.core);
         let turn = tokio::task::spawn_blocking(move || {
             // The engine's own terminal `turn_end` frame keeps the
             // trailing `Done` fallback silent.
@@ -1090,6 +1121,11 @@ impl TurnRunner {
                     EngineEvent::Done(Ok(())) if !engine_turn_ended => {
                         vec![json!({ "type": "turn_end" })]
                     }
+                    EngineEvent::Done(Err(error))
+                        if !engine_turn_ended && error == crate::turn_time_budget::EXPIRED =>
+                    {
+                        vec![json!({ "type": "turn_end", "aborted": true })]
+                    }
                     EngineEvent::Done(Err(error)) if !engine_turn_ended => {
                         herdr_settle_error_seen
                             .lock()
@@ -1291,6 +1327,30 @@ impl TurnRunner {
                 emit(EngineEvent::Done(Err(format!(
                     "ACP delivery not sent: {error:#}"
                 ))));
+            } else if let Some(error) = budget_error {
+                emit(EngineEvent::Done(Err(error.into())));
+            } else if let Some(budget) = budget {
+                // Persist queue removal before any action: the recovery
+                // journal must not replay this admitted task with a fresh clock.
+                if let Err(error) = super::queue::persist_queue_checkpoint(
+                    &budget_recovery,
+                    &budget_core,
+                    QueueCheckpoint::Admitted {
+                        operation: "time_budget_delivery",
+                    },
+                ) {
+                    emit(EngineEvent::Done(Err(format!(
+                        "Time-budgeted task not started: {error:#}"
+                    ))));
+                    return held_run_end;
+                }
+                engine.run_budgeted_prompt(
+                    prompt_index,
+                    request,
+                    budget,
+                    &aborted_probe,
+                    &mut emit,
+                );
             } else {
                 engine.run_prompt(prompt_index, request, &aborted_probe, &mut emit);
             }
@@ -1345,12 +1405,41 @@ impl TurnRunner {
             if !more_queued {
                 settle_engine.clear_progress_note();
             }
+            let budget = core.time_budget.take();
+            core.time_budget_handoff = budget.and_then(|budget| {
+                if !core.run_cut_at_tool_boundary
+                    || !core.turn_completed
+                    || core.turn_cancelled
+                    || core.abort_requested
+                    || core.shutdown_requested
+                    || budget.expired()
+                {
+                    return None;
+                }
+                let steer = core.steering.front()?;
+                if steer.custom_message.is_some()
+                    || steer.priority != super::QueuePriority::Human
+                    || steer.message.trim_start().starts_with('/')
+                {
+                    return None;
+                }
+                Some((core.generation.clone(), steer.admission_id.clone()?, budget))
+            });
             core.busy = false;
             core.active_action = None;
             core.running_admission_ids.clear();
             more_queued
         };
         self.push_roster_delta();
+        if budget.is_some() {
+            let expired = matches!(
+                turn_outcome.lock().unwrap().as_ref(),
+                Some(TurnSettle::Failed(error)) if error == crate::turn_time_budget::EXPIRED
+            );
+            self.emit_turn_event(
+                json!({"type": "time_budget", "deadlineMs": null, "expired": expired}),
+            );
+        }
         // The fallback `agent_end` closes the last `agent_start` on the wire
         // when no engine `agent_end` did: session commands, pre-model
         // failures, the admission consult's pre-run abort (no run

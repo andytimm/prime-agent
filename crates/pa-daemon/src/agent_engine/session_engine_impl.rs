@@ -1595,6 +1595,50 @@ impl SessionEngine for AgentSessionEngine {
         self.clear_image_route();
     }
 
+    fn run_budgeted_prompt(
+        &self,
+        prompt_index: usize,
+        request: PromptRequest,
+        budget: crate::turn_time_budget::TurnTimeBudget,
+        aborted: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(EngineEvent) -> bool,
+    ) {
+        if self
+            .goal_state_value()
+            .get("status")
+            .and_then(Value::as_str)
+            == Some("active")
+            || self.autonomous.blocking_lock().enabled
+        {
+            emit(EngineEvent::Done(Err(
+                "Pause /goal and turn off /autonomous before using /persist.".into(),
+            )));
+            return;
+        }
+        // Store only for this admitted run. Even a panic cannot lend the
+        // deadline or its developer context to the next prompt.
+        struct BudgetScope<'a>(
+            &'a std::sync::Mutex<Option<crate::turn_time_budget::TurnTimeBudget>>,
+        );
+        impl Drop for BudgetScope<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().take();
+            }
+        }
+        *self.turn_time_budget.lock().unwrap() = Some(budget);
+        let _scope = BudgetScope(&self.turn_time_budget);
+        let cancelled = || aborted() || budget.expired();
+        self.run_prompt(prompt_index, request, &cancelled, &mut |event| {
+            if matches!(event, EngineEvent::DoneAborted) && budget.expired() && !aborted() {
+                emit(EngineEvent::Done(Err(
+                    crate::turn_time_budget::EXPIRED.into()
+                )))
+            } else {
+                emit(event)
+            }
+        });
+    }
+
     fn abort_in_flight_turn(&self) {
         // The active run aborts and the in-flight fetch cancels; none in flight: nothing.
         let agent = self

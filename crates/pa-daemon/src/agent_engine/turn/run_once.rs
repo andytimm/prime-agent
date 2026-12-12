@@ -425,6 +425,15 @@ impl AgentSessionEngine {
                 agent.continue_run().await
             }
         });
+        let budget = *self.turn_time_budget.lock().unwrap();
+        let deadline = async move {
+            if let Some(budget) = budget {
+                tokio::time::sleep_until(budget.deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(deadline);
         let mut aborted_turn = false;
         let mut admission_error: Option<anyhow::Error> = None;
         let mut settled = false;
@@ -441,6 +450,7 @@ impl AgentSessionEngine {
                 break;
             }
             tokio::select! {
+                () = &mut deadline => aborted_turn = true,
                 () = &mut abort_wake => {
                     if aborted() {
                         abort_armed.store(true, std::sync::atomic::Ordering::SeqCst);

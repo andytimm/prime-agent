@@ -255,6 +255,17 @@ impl SessionUi {
                 if meta_sequence > self.last_event_sequence {
                     self.last_event_sequence = meta_sequence;
                 }
+                if event.get("type").and_then(Value::as_str) == Some("time_budget") {
+                    view.time_budget_deadline_ms = event.get("deadlineMs").and_then(Value::as_u64);
+                    if event.get("expired").and_then(Value::as_bool) == Some(true) {
+                        self.note_as(
+                            "Time budget expired. Work so far is still in this session.",
+                            StatusKind::Warning,
+                            view,
+                        );
+                    }
+                    self.dirty = true;
+                }
                 if let Some(update) = event_to_update(&event) {
                     self.apply_update(update, view);
                 }
@@ -276,6 +287,7 @@ impl SessionUi {
                     self.run_open = false;
                     self.outcome_after_compaction = None;
                     view.working = None;
+                    view.time_budget_deadline_ms = None;
                     view.retry = None;
                     view.compaction = None;
                     // The closed session cannot run again: its remembered

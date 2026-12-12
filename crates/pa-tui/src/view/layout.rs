@@ -416,6 +416,28 @@ impl AgentView {
         } else if let Some(working) = &self.working {
             tail.extend(render_loader(working, self.pulse_frame, &self.theme, width));
         }
+        if let Some(deadline) = self.time_budget_deadline_ms {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_millis() as u64);
+            let remaining = deadline.saturating_sub(now_ms).div_ceil(1000);
+            let label = if remaining == 0 {
+                " Time budget · settling".to_string()
+            } else {
+                format!(
+                    " Time budget · {} left",
+                    crate::chat::format_working_elapsed(remaining)
+                )
+            };
+            tail.push(crate::chat::pad_to(
+                vec![crate::Span::styled(
+                    label,
+                    self.theme.fg_style(crate::theme::ThemeColor::Muted),
+                )],
+                width,
+                ratatui::style::Style::default(),
+            ));
+        }
         // The side-question pane hugs the transcript tail, not the dock, so the frame's slack
         // lands between the pane and the editor (TS mounts it behind a `Spacer(1)`).
         if let Some(pane) = &self.side_pane {
