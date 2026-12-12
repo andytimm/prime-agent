@@ -619,6 +619,12 @@ impl SupervisorChildSessionsInner {
                 // pending edge must be on the parent's ledger before the
                 // notice's follow-up turn mints its own request.
                 self.record_child_return(record).await;
+                // A cached verdict is enough for wait_any. Wake it after the
+                // ledger return, without waiting for the parent to admit the
+                // terminal notice. The settle hook still runs after delivery.
+                if !record.lock().await.run.funnel_fired() {
+                    self.settle_notify.notify_waiters();
+                }
                 self.emit_child_update(record).await;
                 // Only a successful run completes the display (TS
                 // `completeRlmSubagentRuntime`); a cancelled or failed run
@@ -892,6 +898,7 @@ impl SupervisorChildSessionsInner {
         // the thrown-run arm): a child that committed requests before
         // failing still returns them; a zero-commit child records nothing.
         self.record_child_return(record).await;
+        self.settle_notify.notify_waiters();
         self.deliver_terminal_notice(record, message).await;
         self.fire_settle_hook(record).await;
         self.retire_refine_child_record(record).await;

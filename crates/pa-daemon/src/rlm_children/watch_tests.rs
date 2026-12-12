@@ -2417,11 +2417,17 @@ async fn sessions_with_independent_children(
                             command_type,
                             Some(json!({ "text": "the child final answer" })),
                         ),
-                        "follow_up" => response_success(
-                            Some(&id),
-                            command_type,
-                            Some(json!({ "queued": true })),
-                        ),
+                        "follow_up" => {
+                            if stalled.contains(&target.as_str()) {
+                                stall_reads_task.fetch_add(1, Ordering::SeqCst);
+                                continue;
+                            }
+                            response_success(
+                                Some(&id),
+                                command_type,
+                                Some(json!({ "queued": true })),
+                            )
+                        }
                         other => response_failure(Some(&id), other, "unexpected command", None),
                     };
                     let mut line = serde_json::to_string(&response).unwrap();
@@ -2517,6 +2523,51 @@ async fn collect_wait_any_returns_on_the_first_settlement() {
     assert_eq!(by_id("sub-b").status, "running");
     assert!(!by_id("sub-b").settled);
     assert!(running_b.load(Ordering::SeqCst));
+}
+
+/// A parked collect sees the same cached verdict as one started after
+/// settlement, even if the parent has not yet accepted the inbox notice.
+#[tokio::test]
+async fn collect_wait_any_does_not_wait_for_parent_notice() {
+    use std::future::poll_fn;
+    use std::task::Poll;
+
+    let (sessions, stalled) = sessions_with_independent_children(
+        vec![("wait-a", Arc::new(AtomicBool::new(false)))],
+        &["parent-live"],
+    )
+    .await;
+    push_flagged_child(&sessions, "sub-a", "wait-a").await;
+    let record = sessions.inner.children.lock().await[0].clone();
+    record.lock().await.model = "acp/fixture/default".to_string();
+
+    let mut collect = sessions.collect(vec!["sub-a".to_string()], 60_000, /*wait_any*/ true);
+    // Poll before starting the watcher so collect registers its wake on a running record.
+    assert!(poll_fn(|cx| Poll::Ready(collect.as_mut().poll(cx)))
+        .await
+        .is_pending());
+    let watcher = tokio::spawn({
+        let sessions = sessions.clone();
+        async move { sessions.inner.watch_child_settle(&record).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while stalled.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent notice RPC must reach the stall");
+
+    let result = tokio::time::timeout(Duration::from_secs(1), &mut collect).await;
+    watcher.abort();
+    let rows = result
+        .expect("the verdict must wake collect before the parent acknowledges its notice")
+        .expect("collect succeeds");
+    assert_eq!(
+        rows[0].answer_text.as_deref(),
+        Some("the child final answer")
+    );
+    assert!(rows[0].settled);
 }
 
 /// The default `wait_any=false` keeps the wait-for-all behavior: settling
