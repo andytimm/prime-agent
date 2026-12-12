@@ -16,7 +16,7 @@ A fork to run [Claude Code](https://github.com/agentclientprotocol/claude-agent-
 cargo install --git https://github.com/andytimm/prime-agent pa-cli
 ```
 
-**Custom themes (0.10.8+):** Use the theme filename without `.json` as the `theme` setting. For example, `~/.prime/agent/themes/my-theme.json` is selected with `"theme": "my-theme"`. To keep the file elsewhere, list its path in the `themes` setting and select it by filename the same way.
+**Custom themes (0.10.8+):** If `theme` contains a file path, replace it with the filename without `.json` (for example, `"theme": "my-theme"`). If the file is outside `~/.prime/agent/themes`, add its path to the `themes` list.
 
 ---
 

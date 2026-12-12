@@ -201,14 +201,19 @@ fn validate_completion(data: &Value) -> anyhow::Result<KernelNotice> {
         details["outputTail"] = tail.into();
     }
     if let Some(worker) = data.get("externalWorker") {
-        decorate_claude_notice(&mut notice, worker, exit_code);
+        decorate_claude_notice(&mut notice, worker, exit_code, stopped);
     }
     Ok(notice)
 }
 
 /// Keep the existing custom type and pid+command key for queue withdrawal/recovery.
 /// Missing or malformed optional metadata leaves the ordinary shell notice intact.
-fn decorate_claude_notice(notice: &mut KernelNotice, worker: &Value, exit_code: i64) {
+fn decorate_claude_notice(
+    notice: &mut KernelNotice,
+    worker: &Value,
+    exit_code: i64,
+    stopped: bool,
+) {
     if worker["provider"] != "Claude Code" {
         return;
     }
@@ -222,7 +227,7 @@ fn decorate_claude_notice(notice: &mut KernelNotice, worker: &Value, exit_code: 
         return;
     };
     if exit_code != 0 {
-        status = "failed";
+        status = if stopped { "stopped" } else { "failed" };
     }
     let field = |key: &str, limit| {
         let clean: String = worker[key]
@@ -805,6 +810,17 @@ mod tests {
         assert_eq!(
             validate_completion(&payload).unwrap().row.details.unwrap()["externalWorker"]["status"],
             "failed"
+        );
+        payload["stopped"] = true.into();
+        let stopped = validate_completion(&payload).unwrap();
+        assert!(stopped
+            .row
+            .content
+            .text()
+            .contains("review patch · stopped"));
+        assert_eq!(
+            stopped.row.details.unwrap()["externalWorker"]["status"],
+            "stopped"
         );
         payload["externalWorker"]["provider"] = "other".into();
         assert!(validate_completion(&payload)

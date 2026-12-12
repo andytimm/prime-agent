@@ -359,10 +359,16 @@ mod tests {
 
     #[test]
     fn claude_shell_completion_collapses_to_named_status_and_expands_preview() {
-        for (status, mark) in [("ready", "✓"), ("blocked", "!"), ("failed", "✗")] {
+        for (status, mark) in [
+            ("ready", "✓"),
+            ("blocked", "!"),
+            ("failed", "✗"),
+            ("stopped", "○"),
+        ] {
             let notice = serde_json::json!({
                 "customType": "async_bash_completion", "content": "Named completion notice",
-                "details": {"pid": 9, "command": "worker", "exitCode": 0, "externalWorker": {
+                "details": {"pid": 9, "command": "worker", "exitCode": if status == "stopped" { -15 } else { 0 },
+                    "stopped": status == "stopped", "externalWorker": {
                     "provider": "Claude Code", "id": "run-1", "name": "review", "status": status,
                     "preview": "Inspected the patch."
                 }}

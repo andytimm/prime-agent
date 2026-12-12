@@ -626,7 +626,9 @@ impl AgentsViewMode {
         let mut icon_style = theme
             .fg_style(icon_color)
             .add_modifier(ratatui::style::Modifier::BOLD);
-        if let Some(color) = accent.filter(|_| row.section != Section::Running) {
+        if let Some(color) =
+            accent.filter(|_| child_state.is_none() && row.section != Section::Running)
+        {
             icon_style = icon_style.fg(color);
         }
         // The indent clips to the name column after the icon prefix, so a deep row keeps the

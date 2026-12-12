@@ -457,6 +457,7 @@ fn shell_completion_row(message: &Value, details: &Value) -> ShellCompletionRow 
     let status = match worker["status"].as_str() {
         Some("ready") => Some(("ready", "✓", ThemeColor::Muted)),
         Some("blocked") => Some(("blocked", "!", ThemeColor::Warning)),
+        Some("stopped") => Some(("stopped", "○", ThemeColor::Muted)),
         Some("failed") => Some(("failed", "✗", ThemeColor::Error)),
         _ => None,
     };
@@ -469,10 +470,10 @@ fn shell_completion_row(message: &Value, details: &Value) -> ShellCompletionRow 
         return ShellCompletionRow {
             worker_header: Some((format!("{mark} Claude Code · {name} · {status}"), color)),
             label: format!("Claude Code · {name} · {status}"),
-            outcome: if status == "failed" {
-                ShellCompletionOutcome::Failed
-            } else {
-                ShellCompletionOutcome::Finished
+            outcome: match status {
+                "failed" => ShellCompletionOutcome::Failed,
+                "stopped" => ShellCompletionOutcome::Stopped,
+                _ => ShellCompletionOutcome::Finished,
             },
             content: worker["preview"]
                 .as_str()
