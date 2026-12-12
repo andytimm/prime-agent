@@ -619,6 +619,12 @@ impl SupervisorChildSessionsInner {
                 // pending edge must be on the parent's ledger before the
                 // notice's follow-up turn mints its own request.
                 self.record_child_return(record).await;
+                // A cached verdict is enough for wait_any. Wake it after the
+                // ledger return, without waiting for the parent to admit the
+                // terminal notice. The settle hook still runs after delivery.
+                if !record.lock().await.run.funnel_fired() {
+                    self.settle_notify.notify_waiters();
+                }
                 self.emit_child_update(record).await;
                 // Only a successful run completes the display (TS
                 // `completeRlmSubagentRuntime`); a cancelled or failed run
@@ -892,6 +898,7 @@ impl SupervisorChildSessionsInner {
         // the thrown-run arm): a child that committed requests before
         // failing still returns them; a zero-commit child records nothing.
         self.record_child_return(record).await;
+        self.settle_notify.notify_waiters();
         self.deliver_terminal_notice(record, message).await;
         self.fire_settle_hook(record).await;
         self.retire_refine_child_record(record).await;
@@ -973,12 +980,31 @@ impl SupervisorChildSessionsInner {
             )
         };
         let outcome = if finished {
-            self.last_assistant_text(&active_session_id, session_file)
-                .await
-                .map_or(
-                    RefineChildOutcome::Failed(None),
-                    RefineChildOutcome::Answered,
-                )
+            let cut_off_at_output_limit = match session_file.as_ref() {
+                Some(path) => {
+                    let path = path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        last_assistant_stopped_on_length_from_file(&path)
+                    })
+                    .await
+                    .ok()
+                    .unwrap_or(false)
+                }
+                None => false,
+            };
+            if cut_off_at_output_limit {
+                RefineChildOutcome::Failed(Some(
+                    "Refinement reply was cut off at its output limit before finishing."
+                        .to_string(),
+                ))
+            } else {
+                self.last_assistant_text(&active_session_id, session_file)
+                    .await
+                    .map_or(
+                        RefineChildOutcome::Failed(None),
+                        RefineChildOutcome::Answered,
+                    )
+            }
         } else {
             RefineChildOutcome::Failed(error)
         };
@@ -1020,6 +1046,23 @@ pub(super) fn last_assistant_text_from_file(session_file: &str) -> Option<String
             .then(|| crate::types::message_text(message))
             .filter(|text| !text.is_empty())
     })
+}
+
+/// Whether the child's newest persisted assistant row stopped at the output limit.
+pub(super) fn last_assistant_stopped_on_length_from_file(session_file: &str) -> bool {
+    let Ok(content) = std::fs::read_to_string(session_file) else {
+        return false;
+    };
+    content
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let row: Value = serde_json::from_str(line.trim()).ok()?;
+            let message = row.get("message").filter(|_| row["type"] == "message")?;
+            (crate::types::message_role(message) == Some("assistant"))
+                .then(|| message.get("stopReason").and_then(Value::as_str) == Some("length"))
+        })
+        .unwrap_or(false)
 }
 
 /// The error a child's final turn ended in, read from its durable session
@@ -1236,6 +1279,49 @@ pub(super) mod exit_capture_tests {
         assert_eq!(last_assistant_text_from_file(&bare.to_string_lossy()), None);
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(&bare);
+    }
+
+    #[test]
+    fn length_stop_reader_checks_only_the_newest_assistant_row() {
+        let length_file = std::env::temp_dir().join(format!(
+            "pa-rlm-length-stop-{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let stop_row = r#"{"type":"message","message":{"role":"assistant","content":"ok","stopReason":"stop"}}"#;
+        let length_row = r#"{"type":"message","message":{"role":"assistant","content":"partial","stopReason":"length"}}"#;
+        let trailing_custom = r#"{"type":"custom_message","customType":"notice","content":"x"}"#;
+        std::fs::write(
+            &length_file,
+            format!(
+                "{stop_row}
+{length_row}
+{trailing_custom}
+"
+            ),
+        )
+        .expect("write length session file");
+        assert!(last_assistant_stopped_on_length_from_file(
+            &length_file.to_string_lossy()
+        ));
+
+        // A later clean stop clears the earlier length stop.
+        std::fs::write(
+            &length_file,
+            format!(
+                "{length_row}
+{stop_row}
+"
+            ),
+        )
+        .expect("write clean-stop session file");
+        assert!(!last_assistant_stopped_on_length_from_file(
+            &length_file.to_string_lossy()
+        ));
+
+        let _ = std::fs::remove_file(&length_file);
+        assert!(!last_assistant_stopped_on_length_from_file(
+            &length_file.to_string_lossy()
+        ));
     }
 
     /// The retry episode's durable outcome row, as the worker persists it.

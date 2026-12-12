@@ -25,6 +25,37 @@ fn acp_child_model_and_nonrunning_dots_are_tinted() {
 }
 
 #[test]
+fn acp_child_outcome_icons_keep_their_status_colors() {
+    let (mut mode, index) = mode_with_row("worker", "acp/claude");
+    let row = &mut mode.rows[index];
+    row.kind = RowKind::Subagent;
+    row.section = Section::Inactive;
+    for (summary, glyph, tone) in [
+        (
+            serde_json::json!({"taskState": "error"}),
+            "✕",
+            ThemeColor::Error,
+        ),
+        (
+            serde_json::json!({"taskState": "cancelled"}),
+            "⊘",
+            ThemeColor::Warning,
+        ),
+        (
+            serde_json::json!({"taskState": "completed", "answerPreview": "done"}),
+            "✓",
+            ThemeColor::Success,
+        ),
+    ] {
+        mode.rows[index].summary = summary;
+        let layout = build_layout(&mode.rows, 120);
+        let line = mode.render_row(&mode.rows[index], &layout, 120, /*hovered*/ false);
+        let icon = line.iter().find(|span| span.content == glyph).unwrap();
+        assert_eq!(icon.style.fg, mode.theme.fg_style(tone).fg);
+    }
+}
+
+#[test]
 fn idle_draws_only_on_running_row_pulses() {
     for count in [0, 100, 1000] {
         for running in [false, true] {
