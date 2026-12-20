@@ -37,11 +37,11 @@ pub(crate) use queue::{
     admit_kernel_notice, checkpoint_queue_recovery, clear_withdrawn_progress_note,
     consume_shown_inbox_items_locked, continues_session_work,
     deliver_inbox_arrival_row_for_route_locked, enqueue_priority, gather_delivery_batch,
-    inbox_wake_delivers_agent_message, parse_custom_message, parse_prompt_images, queue_lanes,
-    queued_bash_completion_notices, queued_cell_completion_deliveries,
-    refresh_inbox_wake_rows_locked, restore_queue_snapshot, restored_turn_policy, row_wakes_a_cell,
-    steering_cuts_run, withdraw_bash_completion_notice, withdraw_drained_inbox_notice,
-    QueueCheckpoint, QueueLanes, QueuedItem, TurnPolicy, TurnSettle, ABORTED_TURN_SETTLE_ERROR,
+    inbox_wake_delivers_agent_message, parse_custom_message, parse_prompt_images, priority_index,
+    queue_lanes, queued_completion_delivery_rows, refresh_inbox_wake_rows_locked,
+    restore_queue_snapshot, restored_turn_policy, row_wakes_a_cell, steering_cuts_run,
+    withdraw_bash_completion_notice, withdraw_drained_inbox_notice, QueueCheckpoint, QueueLanes,
+    QueuedItem, TurnPolicy, TurnSettle, TurnWaiter, ABORTED_TURN_SETTLE_ERROR,
     INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY, PROMPT_ABORTED_BEFORE_DELIVERY,
     QUEUED_INPUT_SUSPENDED, QUEUED_PROMPT_DELETED, SIDE_QUESTION_SETTLE_TIMEOUT,
 };
@@ -325,6 +325,7 @@ impl Worker {
             turn_cancelled: false,
             turn_completed: false,
             last_turn_error: None,
+            last_user_refine_error: None,
             suppress_aborted_row: false,
             shutdown_requested: false,
             supervisor_lost: false,
@@ -337,6 +338,8 @@ impl Worker {
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
             decision_child: false,
+            minted_board_path: None,
+            subagent_effort: None,
             rlm_child_id: None,
             parent_active_session_id: None,
             parent_session_id: None,
@@ -348,6 +351,7 @@ impl Worker {
             forced_all_steering: false,
             retry_abort_requested: false,
             queued_input_suspended: false,
+            abort_suspended_queue: false,
             pending_next_turn: Vec::new(),
             active_action: None,
             inbox_wake_due: None,
@@ -778,10 +782,9 @@ impl Worker {
                             pa_core::session_engine::inbox::inbox_notice_fields(&notice),
                         ) {
                             let now = pa_core::autonomous::now_millis();
-                            if engine.push_to_live_inbox(&inbox, fields, now).is_some() {
-                                return;
-                            }
+                            let _ = engine.push_to_live_inbox_unbounded(&inbox, fields, now);
                         }
+                        return;
                     }
                     // Revalidated inside the admission's lock section: the
                     // close paths mark the session BEFORE clearing the lanes.
@@ -898,6 +901,10 @@ impl Worker {
                 roster_delta_sequence: std::sync::Arc::clone(&roster_delta_sequence),
             });
         crate::roster_activity::spawn_roster_activity_watch(&events, roster_pushes.clone());
+        if let Some(concrete) = agent_engine.as_ref() {
+            let queue = roster_pushes.clone();
+            concrete.set_roster_push_hook(std::sync::Arc::new(move || queue.push()));
+        }
         if let Some(children) = agent_engine
             .as_ref()
             .and_then(|engine| engine.children.as_ref())

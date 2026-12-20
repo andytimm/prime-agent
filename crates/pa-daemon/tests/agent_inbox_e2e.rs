@@ -377,7 +377,7 @@ fn drain_run_script(request: usize) -> Vec<String> {
                         "id": "call-drain-1",
                         "type": "function",
                         "function": python_cell(
-                            "from rlm import bash, inbox\nh1 = bash('sleep 2; echo DRAIN_E2E_ONE')\nprint('handle started')"
+                            "from rlm import bash\nh1 = bash('sleep 2; echo DRAIN_E2E_ONE')\nprint('handle started')"
                         )
                     }]
                 }),
@@ -938,8 +938,8 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
         "the journal holds the three message records: {journal}"
     );
     assert!(
-        journal.contains("\"kind\":\"drained\""),
-        "the read appended its drain marker: {journal}"
+        journal.contains("\"kind\":\"removed\""),
+        "the read journaled its removal: {journal}"
     );
 
     // THE KILL SWITCH: `agentInbox.enabled: false` restores the direct
@@ -1388,8 +1388,8 @@ fn agent_messages_route_into_the_inbox_and_targeted_reads_pull_them_back() {
         "the delivered message journaled with its class: {journal}"
     );
     assert!(
-        journal.contains("\"kind\":\"drained\""),
-        "the read appended its drain marker: {journal}"
+        journal.contains("\"kind\":\"removed\""),
+        "the read journaled its removal: {journal}"
     );
 
     // THE KILL SWITCH: `agentInbox.enabled: false` restores the direct
@@ -1627,10 +1627,8 @@ fn acp_followup_script(request: usize) -> Vec<String> {
             chunk(&json!({}), Some("stop")),
         ];
     }
-    vec![
-        chunk(
-            &json!({"role":"assistant", "tool_calls":[{
-                "index":0, "id":"spawn-acp", "type":"function", "function":python_cell(r#"
+    let spawn = python_cell(
+        r"
 from pathlib import Path
 h = await rlm.spawn('Send the fixture message', name='mcp-bridge-child', model='acp/fixture/default')
 result, = await rlm.collect(h, timeout_ms=30000)
@@ -1638,7 +1636,12 @@ assert result.settled, result
 Path('child-id').write_text((await rlm.list_subagents())[0].active_session_id)
 delivered = await agent_message.send('E2E_PARENT_FOLLOWUP', receiver_role='child', receiver_name=h.name)
 assert delivered['deliveryStatus'] in ('delivered', 'queued'), delivered
-"#)
+",
+    );
+    vec![
+        chunk(
+            &json!({"role":"assistant", "tool_calls":[{
+                "index":0, "id":"spawn-acp", "type":"function", "function":spawn
             }]}),
             None,
         ),
@@ -1715,7 +1718,7 @@ print(('CHILD_NOTICE_READ', after.count))"
 }
 
 /// The agent-lifecycle class: a settled child's terminal notice lands in
-/// the parent's durable inbox (class `child-exited`, sender = the child
+/// the parent's durable inbox (class `child-exited`, key = the child
 /// name, status in the metadata), ONE coalesced short notice wakes the
 /// parent and shows the entry inline, its delivery consumes the record,
 /// no full `rlm_child_terminal_notice` row steers, and the journal keeps
@@ -1873,12 +1876,12 @@ fn a_settled_child_lands_its_child_notice_in_the_parent_inbox() {
     );
     assert!(
         journal.contains("\"class\":\"child-exited\"")
-            && journal.contains("\"sender\":\"f20-worker\"")
+            && journal.contains("\"sessionName\":\"f20-worker\"")
             && journal.contains("completed_without_reply"),
-        "the journal names the class, the sender, and the kind: {journal}"
+        "the journal names the class, the child, and the kind: {journal}"
     );
     assert!(
-        journal.contains("\"kind\":\"withdrawn\""),
+        journal.contains("\"kind\":\"removed\""),
         "the delivery journaled its consumption: {journal}"
     );
 

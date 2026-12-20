@@ -1,6 +1,7 @@
 //! A user-authorized time ceiling for one native run. The monotonic clock
 //! enforces it; UTC is the corresponding display and model-facing deadline.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -62,7 +63,7 @@ impl TurnTimeBudget {
 
     pub(crate) fn add_context(self, prompt: &mut String) {
         let deadline = crate::util::iso_from_unix_ms(self.deadline_ms);
-        prompt.push_str(&format!("\n\n[prime-time-budget]\nThis task has a hard stop at {deadline} (UTC). Treat it as a ceiling, not a quota. Identify and check the highest-value uncertainties, revise if the evidence changes your mind, and leave time to report what you verified and what remains. Finish early if more work is unlikely to help. Use the existing Python clock (datetime.now(timezone.utc)) if you need the current time; do not spin or poll unnecessarily. This budget does not expand your permissions.\n[/prime-time-budget]"));
+        let _ = write!(prompt, "\n\n[prime-time-budget]\nThis task has a hard stop at {deadline} (UTC). Treat it as a ceiling, not a quota. Identify and check the highest-value uncertainties, revise if the evidence changes your mind, and leave time to report what you verified and what remains. Finish early if more work is unlikely to help. Use the existing Python clock (datetime.now(timezone.utc)) if you need the current time; do not spin or poll unnecessarily. This budget does not expand your permissions.\n[/prime-time-budget]");
     }
 }
 
@@ -74,7 +75,7 @@ mod tests {
     fn a_budget_requires_a_real_task_and_a_bounded_duration() {
         assert_eq!(
             parse("/persist 30m inspect\nthe result"),
-            Ok((Duration::from_secs(1800), "inspect\nthe result"))
+            Ok((Duration::from_mins(30), "inspect\nthe result"))
         );
         for bad in [
             "/persist",

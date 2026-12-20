@@ -331,6 +331,7 @@ impl Supervisor {
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
         command_id: &str,
         type_name: &str,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
         let DaemonCommand::RenameSavedSession {
             active_session_id,
@@ -409,13 +410,14 @@ impl Supervisor {
                 }
                 // The live form forwards to the owning worker (TS rewrites
                 // the selector onto the resolved summary's ids).
-                self.route_client_command(
+                self.route_client_command_ordered(
                     command,
                     client_id,
                     attached,
                     command_id.to_string(),
                     type_name.to_string(),
                     None,
+                    enqueue_done,
                 )
                 .await
             })
@@ -491,7 +493,80 @@ impl Supervisor {
         scope.ok_or_else(|| format!("Unknown active session: {active_session_id}"))
     }
 
-    fn rewrite_roster_session_name(&self, session_path: &str, name: &str) {
+    pub(crate) fn apply_live_rename_summary(
+        &self,
+        active_session_id: &str,
+        response: &DaemonResponse,
+        fallback_name: &str,
+    ) {
+        let persisted_name = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("sessionName"))
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_name);
+        let counter = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("rosterDeltaSequence"))
+            .and_then(Value::as_u64);
+        let instance = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("workerInstanceId"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let changed = {
+            let mut roster = self
+                .roster
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !roster.accept_roster_pull(active_session_id, instance, counter) {
+                return;
+            }
+            let Some(entry) = roster.by_active_session_id(active_session_id).cloned() else {
+                return;
+            };
+            let mut summary = match response.data.as_ref().filter(|data| data.is_object()) {
+                Some(fresh) if fresh.get("sessionId").and_then(Value::as_str).is_some() => {
+                    fresh.clone()
+                }
+                _ => entry.summary.clone(),
+            };
+            if summary.get("telemetryDisabled").is_none() {
+                if let Some(disabled) = entry.summary.get("telemetryDisabled") {
+                    summary["telemetryDisabled"] = disabled.clone();
+                }
+            }
+            summary["sessionName"] = json!(persisted_name);
+            let worker_id = entry.worker_id.clone();
+            let status_label = entry.status_label;
+            Some(roster.write_summary(summary, worker_id.as_deref(), status_label.as_deref()))
+        };
+        if let Some(entry) = changed {
+            self.push_roster_update(vec![entry], Vec::new());
+        }
+    }
+
+    pub(crate) fn apply_rename_saved_session_roster_update(
+        &self,
+        worker_id: &str,
+        session_path: &str,
+        trimmed_name: &str,
+        response: &mut DaemonResponse,
+    ) {
+        if !response.success {
+            return;
+        }
+        if response.data.is_some() {
+            self.apply_live_rename_summary(worker_id, response, trimmed_name);
+            response.data = None;
+        } else {
+            self.rewrite_roster_session_name(session_path, trimmed_name);
+        }
+    }
+
+    pub(crate) fn rewrite_roster_session_name(&self, session_path: &str, name: &str) {
         let canonical = canonical_session_path(Path::new(session_path))
             .to_string_lossy()
             .to_string();
@@ -842,13 +917,12 @@ impl Worker {
             })
         };
         if own_file {
-            // The live form answers success with no data, unlike the
-            // `rename` command's summary.
+            // Return the stamped rename summary so the supervisor can update
+            // and fence its live roster synchronously; the supervisor strips
+            // `data` before sending the client response.
             let mut payload = Map::new();
             payload.insert("name".to_string(), json!(name));
-            let mut response = self.handle_rename("rename_saved_session", &Value::Object(payload));
-            response.data = None;
-            return response;
+            return self.handle_rename("rename_saved_session", &Value::Object(payload));
         }
         let path = Path::new(session_path);
         if read_session_info(path).is_none() {
@@ -1012,6 +1086,7 @@ mod tombstone_usage_tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
         // The delete goes through a final-component symlink: the capture
@@ -1058,6 +1133,7 @@ mod tombstone_usage_tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
         let capture = capture_saved_session_delete(&fifo.to_string_lossy(), None);

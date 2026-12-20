@@ -260,6 +260,14 @@ impl IpythonKernelProvisioner {
         self.inner.pending_detached_completions.count()
     }
 
+    /// Shared handle to the detached-completion residency counter and its release notifier.
+    #[must_use]
+    pub fn pending_detached_completions_handle(
+        &self,
+    ) -> Arc<crate::kernel::shared::PendingDetachedCompletions> {
+        Arc::clone(&self.inner.pending_detached_completions)
+    }
+
     /// Whether the kernel restarted because its predecessor was retired for
     /// an ignored stop interrupt, taking the note: exactly one foreground
     /// result names the restart.
@@ -279,6 +287,12 @@ impl IpythonKernelProvisioner {
             + self
                 .manager()
                 .map_or(0, |manager| manager.background_bash_handle_count())
+    }
+
+    #[must_use]
+    pub fn pending_awaited_bash_snapshots(&self) -> usize {
+        self.manager()
+            .map_or(0, |manager| manager.pending_awaited_bash_snapshots())
     }
 
     /// The Python skills pre-imported at kernel bootstrap.

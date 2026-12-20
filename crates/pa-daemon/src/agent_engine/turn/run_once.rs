@@ -445,7 +445,6 @@ impl AgentSessionEngine {
             tokio::pin!(abort_wake);
             abort_wake.as_mut().enable();
             if aborted() {
-                abort_armed.store(true, std::sync::atomic::Ordering::SeqCst);
                 aborted_turn = true;
                 break;
             }
@@ -453,7 +452,6 @@ impl AgentSessionEngine {
                 () = &mut deadline => aborted_turn = true,
                 () = &mut abort_wake => {
                     if aborted() {
-                        abort_armed.store(true, std::sync::atomic::Ordering::SeqCst);
                         aborted_turn = true;
                     }
                 }
@@ -461,7 +459,6 @@ impl AgentSessionEngine {
                     match event {
                         Some(event) => {
                             if !emit(event) {
-                                abort_armed.store(true, std::sync::atomic::Ordering::SeqCst);
                                 aborted_turn = true;
                             }
                         }
@@ -476,7 +473,6 @@ impl AgentSessionEngine {
                     }
                     while let Ok(event) = rx.try_recv() {
                         if !emit(event) {
-                            abort_armed.store(true, std::sync::atomic::Ordering::SeqCst);
                             aborted_turn = true;
                             break;
                         }

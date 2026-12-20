@@ -217,7 +217,7 @@ fn never_cancelled() -> bool {
 /// The outcome of the direct-delivery attempt.
 enum DirectDelivery {
     /// The target answered with a receipt.
-    Delivered(AgentMessageReceipt),
+    Delivered(Box<AgentMessageReceipt>),
     /// The turn was cancelled before a delivery leg started; nothing was
     /// sent.
     Cancelled,
@@ -254,7 +254,7 @@ impl LinkAgentMessageController {
             anyhow::bail!("Agent messaging cannot target the sending session");
         }
         let receipt = match self.deliver_direct(&input, cancelled).await {
-            DirectDelivery::Delivered(receipt) => receipt,
+            DirectDelivery::Delivered(receipt) => *receipt,
             DirectDelivery::Cancelled => {
                 anyhow::bail!("the agent message send was cancelled");
             }
@@ -329,7 +329,7 @@ impl LinkAgentMessageController {
                     .as_ref()
                     .and_then(|data| receipt_from_wire(data, input.clone()))
                 {
-                    Some(receipt) => DirectDelivery::Delivered(receipt),
+                    Some(receipt) => DirectDelivery::Delivered(Box::new(receipt)),
                     None => DirectDelivery::Failed(
                         "Target session returned an invalid agent-message receipt".to_string(),
                     ),

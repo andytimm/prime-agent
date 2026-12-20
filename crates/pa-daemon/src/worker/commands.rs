@@ -2,8 +2,8 @@
 //! and the abort family.
 use super::{
     clear_withdrawn_progress_note, json, persist_custom_row, response_failure, response_success,
-    KillCloseReason, Lane, QueueCheckpoint, QueuedItem, Result, SessionFile, TurnSettle, VecDeque,
-    Worker, PROMPT_ABORTED_BEFORE_DELIVERY, SIDE_QUESTION_SETTLE_TIMEOUT,
+    KillCloseReason, Lane, QueueCheckpoint, QueuedItem, Result, SessionFile, VecDeque, Worker,
+    PROMPT_ABORTED_BEFORE_DELIVERY, SIDE_QUESTION_SETTLE_TIMEOUT,
 };
 
 use serde_json::Value;
@@ -332,6 +332,7 @@ impl Worker {
             // The queue parks and a plain prompt is rejected until a
             // resume site fires.
             core.queued_input_suspended = true;
+            core.abort_suspended_queue = true;
         }
         // Queue-INVISIBLE turn actions cancel: a direct prompt admitted on an idle
         // session never became a queue row, so the abort must resolve its waiting
@@ -350,9 +351,7 @@ impl Worker {
                             self.prompt_admissions.clear(id);
                         }
                         if let Some(done) = item.done {
-                            let _ = done.send(TurnSettle::Withdrawn(
-                                PROMPT_ABORTED_BEFORE_DELIVERY.to_string(),
-                            ));
+                            done.withdraw(PROMPT_ABORTED_BEFORE_DELIVERY);
                         }
                     }
                 }
@@ -392,13 +391,27 @@ impl Worker {
             }
             Some("background_cell") => {
                 let stopped = self.engine.abort_background_cell();
-                // The report: the idle cancel says whether it stopped a
-                // parked cell, so the frontend can note the outcome
-                // instead of answering success either way.
                 response_success(
                     None,
                     "abort",
                     Some(json!({ "stoppedBackgroundCell": stopped })),
+                )
+            }
+            Some("awaited_bash") => {
+                let stopped = self
+                    .agent_engine
+                    .as_ref()
+                    .map_or(0, |engine| engine.pending_awaited_bash_snapshots());
+                if let Some(engine) = self.agent_engine.as_ref() {
+                    let engine = std::sync::Arc::clone(engine);
+                    tokio::spawn(async move {
+                        engine.abort_awaited_bash_snapshots().await;
+                    });
+                }
+                response_success(
+                    None,
+                    "abort",
+                    Some(json!({ "stoppedAwaitedBash": stopped })),
                 )
             }
             Some(unknown) => response_failure(
@@ -759,10 +772,11 @@ impl Worker {
         core.turn_cancelled = true;
         // The same TS `requestAbort()` suspension as the bare `abort`.
         core.queued_input_suspended = true;
+        core.abort_suspended_queue = true;
         drop(core);
         let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
-        // And the same eager agent abort.
         self.engine.abort_in_flight_turn();
+        self.idle_notify.notify_waiters();
         response_success(None, "abort_and_clear_queue", cleared.data)
     }
 
@@ -843,9 +857,13 @@ impl Worker {
             KillCloseReason::Shutdown => crate::rlm_children::ChildCloseReason::Shutdown,
             KillCloseReason::Replaced => crate::rlm_children::ChildCloseReason::Replaced,
         };
-        if let Err(error) = self.close_rlm_children(child_reason).await {
-            eprintln!("pa-daemon: RLM child close at kill failed: {error:#}");
-        }
+        let children_closed = match self.close_rlm_children(child_reason).await {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("pa-daemon: RLM child close at kill failed: {error:#}");
+                false
+            }
+        };
         // The `archived` entry lands before the turn's aborted row (the abort flag
         // below gates the aborted row), so the file order stays the TS one.
         // The guard rides a block, not an explicit drop: a `drop(core)` does not
@@ -894,6 +912,9 @@ impl Worker {
             agent_engine.dispose_kernel().await;
         } else {
             self.engine.teardown_for_replacement().await;
+        }
+        if children_closed {
+            self.remove_minted_board();
         }
         let active_session_id = self.core.lock().unwrap().active_session_id.clone();
         let _ = self.emit_session_closed(&active_session_id, reason.session_closed_reason());
@@ -953,7 +974,12 @@ impl Worker {
                 return response_failure(None, command, &error.to_string(), None);
             }
         }
-        let summary = self.summary_locked(&core, inputs);
+        let mut summary = self.summary_locked(&core, inputs);
+        let rename_sequence = self
+            .roster_delta_sequence
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        summary.roster_delta_sequence = Some(rename_sequence);
         // TS #2529 `applyStateSessionName`: a rename that changed an
         // existing name leaves the renamed session a displayed transcript
         // notice (" by parent" when the rename arrived from the parent

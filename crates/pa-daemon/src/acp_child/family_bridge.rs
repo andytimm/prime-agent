@@ -404,6 +404,7 @@ impl Call {
 
 /// Runs the private stdio MCP helper before normal CLI startup when a session supplied a capability.
 #[doc(hidden)]
+#[must_use]
 pub fn maybe_run_family_mcp() -> Option<i32> {
     let capability = std::env::var(CAPABILITY_ENV).ok()?;
     if std::env::args_os().len() != 1 {
